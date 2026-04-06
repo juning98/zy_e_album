@@ -225,7 +225,65 @@
 - 函数内部需要有注释，说明函数的实现逻辑
 - 注释必须使用中文
 
-## 9. 待确认
+## 9. 配网组件实现
+
+### 9.1 功能状态
+
+| 功能 | 状态 | 说明 |
+|------|------|------|
+| AP 模式 + Web 服务器 | ✅ 已完成 | SSID: ESP32_ALBUM_CONFIG |
+| WiFi 连接 | ✅ 已完成 | STA 模式，指数退避重试 3 次 |
+| NVS 配置持久化 | ✅ 已完成 | 保存 SSID/Password |
+| 配网页面 | ✅ 已完成 | 中文界面，/api/scan, /api/config |
+| WiFi 连接崩溃修复 | ✅ 已完成 | 正确初始化 esp_netif/事件循环 |
+| 密码解析修复 | ✅ 已完成 | offset 11→12 |
+| 按钮长按重新配网 | ❌ 待实现 | GPIO0 长按 3 秒 |
+
+### 9.2 技术要点
+
+- `esp_netif_init()` 和 `esp_event_loop_create_default()` 在 `prov_init()` 中调用，确保只执行一次
+- WiFi 重试时不调用 `esp_wifi_deinit()`，避免破坏 lwIP 状态
+- `prov_connect_task()` 在独立任务中执行 WiFi 连接，避免阻塞 HTTP handler
+- 密码解析偏移量：`"password":"` 长度 12 字符
+
+### 9.3 API 接口
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/` | GET | 返回配网页面 |
+| `/api/scan` | GET | 扫描可用 WiFi |
+| `/api/config` | POST | 提交 WiFi 配置 |
+| `/api/status` | GET | 获取配网状态 |
+
+### 9.4 配网状态机
+
+| 状态 | 说明 |
+|------|------|
+| PROV_STATE_IDLE | 空闲 |
+| PROV_STATE_STARTING | 启动中 |
+| PROV_STATE_WAITING | 等待配网（AP 模式） |
+| PROV_STATE_CONFIG_RECEIVED | 配置已接收 |
+| PROV_STATE_CONNECTING | WiFi 连接中 |
+| PROV_STATE_SUCCESS | 连接成功 |
+| PROV_STATE_FAILED | 连接失败 |
+
+### 9.5 已知问题
+
+- [x] 密码解析错误 - 已修复
+- [x] WiFi 连接后崩溃 - 已修复
+- [ ] 按钮功能 - 待实现
+
+## 10. 待实现功能
+
+- [ ] 按钮功能：GPIO0 长按 3 秒重新配网
+- [ ] 短按强制拉取新图
+- [ ] 设备注册接口
+- [ ] 图片拉取任务
+- [ ] 显示驱动
+- [ ] 离线模式
+- [ ] 防烧屏策略
+
+## 11. 待确认
 
 - [ ] 服务端注册接口定义
 - [ ] 任务拉取接口定义

@@ -468,27 +468,37 @@ static void wifi_retry_delay(int retry_count)
  * 初始化WiFi，注册事件处理器，设置STA配置，
  * 等待CONNECTED或DISCONNECTED事件（10秒超时）。
  */
-static ea_err_t wifi_connect_sta(prov_ctx_t *ctx)
+static ea_err_t wifi_connect_sta(prov_ctx_t *ctx, bool first_init)
 {
     if (ctx == NULL || strlen(ctx->ssid) == 0) {
         ESP_LOGE(TAG, "wifi_connect_sta: invalid params");
         return EA_ERR_INVALID;
     }
 
-    ESP_LOGI(TAG, "wifi_connect_sta: connecting to SSID=%s", ctx->ssid);
+    ESP_LOGI(TAG, "wifi_connect_sta: connecting to SSID=%s, first_init=%d", ctx->ssid, first_init);
 
     ensure_event_loop();
-    esp_netif_init();
 
-    wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    esp_err_t err = esp_wifi_init(&wifi_cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "wifi_init failed: %s", esp_err_to_name(err));
-        return EA_ERR_GENERIC;
+    esp_err_t err;
+
+    if (first_init) {
+        wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
+        err = esp_wifi_init(&wifi_cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "wifi_init failed: %s", esp_err_to_name(err));
+            return EA_ERR_GENERIC;
+        }
+
+        ctx->sta_netif = esp_netif_create_default_wifi_sta();
+        if (ctx->sta_netif == NULL) {
+            ESP_LOGE(TAG, "esp_netif_create_default_wifi_sta failed");
+            esp_wifi_deinit();
+            return EA_ERR_GENERIC;
+        }
+
+        esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL);
+        esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL);
     }
-
-    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL);
-    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL);
 
     esp_wifi_set_mode(WIFI_MODE_STA);
 
@@ -564,6 +574,8 @@ static ea_err_t prov_start_sta_connection(prov_ctx_t *ctx)
     esp_wifi_stop();
     esp_wifi_deinit();
 
+    ctx->sta_netif = NULL;
+
     for (int retry = 0; retry < PROV_WIFI_RETRY_MAX; retry++) {
         ctx->retry_count = retry;
 
@@ -571,16 +583,17 @@ static ea_err_t prov_start_sta_connection(prov_ctx_t *ctx)
 
         wifi_retry_delay(retry);
 
-        ea_err_t err = wifi_connect_sta(ctx);
+        ea_err_t err = wifi_connect_sta(ctx, retry == 0);
         if (err == EA_OK) {
             prov_set_state(ctx, PROV_STATE_SUCCESS);
             return EA_OK;
         }
 
-        ESP_LOGW(TAG, "WiFi connection attempt %d failed, cleaning up...", retry + 1);
-        esp_wifi_set_mode(WIFI_MODE_NULL);
-        esp_wifi_stop();
-        esp_wifi_deinit();
+        ESP_LOGW(TAG, "WiFi connection attempt %d failed", retry + 1);
+        if (retry < PROV_WIFI_RETRY_MAX - 1) {
+            esp_wifi_set_mode(WIFI_MODE_NULL);
+            esp_wifi_stop();
+        }
     }
 
     prov_set_state(ctx, PROV_STATE_FAILED);
@@ -689,15 +702,17 @@ static void prov_connect_task(void *pvParameters)
         ctx->http_server = NULL;
     }
 
-    ESP_LOGI(TAG, "Stopping WiFi...");
+    ESP_LOGI(TAG, "Switching to STA-only mode...");
+    esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_stop();
-    esp_wifi_deinit();
 
     if (ctx->ap_netif) {
         ESP_LOGI(TAG, "Destroying AP netif...");
         esp_netif_destroy(ctx->ap_netif);
         ctx->ap_netif = NULL;
     }
+
+    esp_wifi_deinit();
 
     ESP_LOGI(TAG, "Saving config to NVS...");
     if (prov_nvs_save_wifi_config(ctx->ssid, ctx->password) != EA_OK) {
@@ -767,6 +782,13 @@ static void prov_handle_start(prov_ctx_t *ctx)
  */
 prov_ctx_t *prov_init(void)
 {
+    static bool s_netif_inited = false;
+    if (!s_netif_inited) {
+        ESP_ERROR_CHECK(esp_netif_init());
+        ESP_ERROR_CHECK(esp_event_loop_create_default());
+        s_netif_inited = true;
+    }
+
     prov_ctx_t *ctx = calloc(1, sizeof(prov_ctx_t));
     if (ctx == NULL) return NULL;
 
