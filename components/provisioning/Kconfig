@@ -1,0 +1,24 @@
+menu "Provisioning Configuration"
+
+config EA_PROV_AP_SSID
+    string "AP SSID prefix"
+    default "ESP32_ALBUM_CONFIG"
+    help
+        SSID prefix for provisioning AP
+
+config EA_PROV_AP_PASSWORD
+    string "AP password"
+    default "12345678"
+    help
+        Password for provisioning AP
+
+config EA_PROV_AP_CHANNEL
+    int "AP channel"
+    default 1
+    range 1 13
+
+config EA_PROV_WEB_PORT
+    int "Web server port"
+    default 80
+
+endmenu

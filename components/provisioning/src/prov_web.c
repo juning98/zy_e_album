@@ -1,0 +1,1157 @@
+#include "prov.h"
+#include "prov_impl.h"
+
+#include <string.h>
+
+#include "esp_err.h"
+#include "esp_http_server.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/task.h"
+
+static const char *TAG = "prov";
+
+#ifndef CONFIG_EA_PROV_AP_SSID
+#define CONFIG_EA_PROV_AP_SSID "ESP32_ALBUM_CONFIG"
+#endif
+
+#ifndef CONFIG_EA_PROV_AP_PASSWORD
+#define CONFIG_EA_PROV_AP_PASSWORD "12345678"
+#endif
+
+#ifndef CONFIG_EA_PROV_AP_CHANNEL
+#define CONFIG_EA_PROV_AP_CHANNEL 1
+#endif
+
+#ifndef CONFIG_EA_PROV_WEB_PORT
+#define CONFIG_EA_PROV_WEB_PORT 80
+#endif
+
+#define PROV_EVENT_GROUP_BIT_CONNECTED (1 << 0)
+#define PROV_EVENT_GROUP_BIT_DISCONNECTED (1 << 1)
+
+#define PROV_WIFI_RETRY_MAX 3
+
+typedef enum {
+    PROV_WIFI_RETRY_STATE_IDLE = 0,
+    PROV_WIFI_RETRY_STATE_CONNECTING,
+    PROV_WIFI_RETRY_STATE_DONE,
+} prov_wifi_retry_state_t;
+
+typedef struct prov_ctx_t {
+    prov_state_t state;
+    prov_state_callback_t state_cb;
+    void *user_data;
+    EventGroupHandle_t event_group;
+    httpd_handle_t http_server;
+    esp_netif_t *ap_netif;
+    esp_netif_t *sta_netif;
+    char ssid[32];
+    char password[64];
+    bool config_received;
+    bool has_nvs_config;
+    int retry_count;
+    int retry_interval;
+    prov_wifi_retry_state_t retry_state;
+} prov_ctx_t;
+
+static prov_ctx_t *s_prov_ctx = NULL;
+
+static void prov_connect_task(void *pvParameters);
+static esp_err_t ensure_event_loop(void);
+
+static const char s_html_page[] = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ESP32相册 - WiFi配网</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, sans-serif; background: linear-gradient(135deg, #667eea, #764ba2); min-height: 100vh; display: flex; justify-content: center; align-items: center; padding: 20px; }
+        .container { background: white; border-radius: 16px; box-shadow: 0 20px 60px rgba(0,0,0,0.3); padding: 40px; width: 100%; max-width: 400px; }
+        h1 { text-align: center; color: #333; margin-bottom: 30px; font-size: 24px; }
+        .status { text-align: center; padding: 15px; border-radius: 8px; margin-bottom: 20px; font-weight: 500; }
+        .status.success { background: #d4edda; color: #155724; }
+        .status.error { background: #f8d7da; color: #721c24; }
+        .status.scanning { background: #fff3cd; color: #856404; }
+        .form-group { margin-bottom: 20px; }
+        label { display: block; margin-bottom: 8px; color: #555; font-weight: 500; }
+        select, input { width: 100%; padding: 12px 16px; border: 2px solid #e0e0e0; border-radius: 8px; font-size: 16px; }
+        input:focus, select:focus { outline: none; border-color: #667eea; }
+        button { width: 100%; padding: 14px; background: linear-gradient(135deg, #667eea, #764ba2); color: white; border: none; border-radius: 8px; font-size: 16px; font-weight: 600; cursor: pointer; margin-top: 10px; }
+        button:hover { transform: translateY(-2px); box-shadow: 0 5px 20px rgba(102,126,234,0.4); }
+        button:disabled { opacity: 0.6; cursor: not-allowed; }
+        .info { text-align: center; margin-top: 20px; color: #888; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>WiFi配网</h1>
+        <div id="status" class="status scanning">正在扫描网络...</div>
+        <form id="configForm">
+            <div class="form-group">
+                <label for="ssid">选择WiFi</label>
+                <select id="ssid" required><option value="">-- 选择网络 --</option></select>
+            </div>
+            <div class="form-group">
+                <label for="password">密码</label>
+                <input type="password" id="password" placeholder="请输入WiFi密码" minlength="1">
+            </div>
+            <button type="submit" id="submitBtn">连接</button>
+            <button type="button" onclick="scanNetworks()">刷新网络</button>
+        </form>
+        <div class="info">ESP32相册</div>
+    </div>
+    <script>
+        let networks = [];
+        async function scanNetworks() {
+            const statusEl = document.getElementById('status');
+            statusEl.className = 'status scanning';
+            statusEl.textContent = '正在扫描...';
+            try {
+                const resp = await fetch('/api/scan');
+                const data = await resp.json();
+                networks = data.networks || [];
+                updateNetworkList();
+            } catch (e) {
+                statusEl.className = 'status error';
+                statusEl.textContent = '扫描失败';
+            }
+        }
+        function updateNetworkList() {
+            const select = document.getElementById('ssid');
+            const statusEl = document.getElementById('status');
+            select.innerHTML = '<option value="">-- 选择网络 --</option>';
+            networks.forEach(net => {
+                const opt = document.createElement('option');
+                opt.value = net.ssid;
+                opt.textContent = net.ssid + (net.rssi ? ' (' + net.rssi + ' dBm)' : '');
+                select.appendChild(opt);
+            });
+            statusEl.className = 'status';
+            statusEl.textContent = '找到 ' + networks.length + ' 个网络';
+        }
+        document.getElementById('configForm').addEventListener('submit', async function(e) {
+            e.preventDefault();
+            const btn = document.getElementById('submitBtn');
+            btn.disabled = true;
+            const statusEl = document.getElementById('status');
+            statusEl.className = 'status scanning';
+            statusEl.textContent = '正在连接WiFi...';
+            const ssid = document.getElementById('ssid').value;
+            const password = document.getElementById('password').value;
+            try {
+                const resp = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ssid: ssid, password: password }) });
+                const data = await resp.json();
+                if (data.success) {
+                    statusEl.className = 'status success';
+                    statusEl.textContent = '配网成功!';
+                    btn.textContent = '成功!';
+                } else { throw new Error(data.error || '配网失败'); }
+            } catch (e) {
+                statusEl.className = 'status error';
+                statusEl.textContent = '错误: ' + e.message;
+                btn.disabled = false;
+            }
+        });
+        scanNetworks();
+    </script>
+</body>
+</html>
+)rawliteral";
+
+/**
+ * @brief 设置配网状态并通知回调
+ *
+ * @param ctx 配网上下文
+ * @param state 新状态
+ *
+ * 更新ctx->state，如果有注册回调则触发。
+ * 用于状态转换时通知外部代码。
+ */
+static void prov_set_state(prov_ctx_t *ctx, prov_state_t state)
+{
+    if (ctx == NULL) return;
+    ctx->state = state;
+    if (ctx->state_cb) {
+        ctx->state_cb(state, ctx->user_data);
+    }
+}
+
+/**
+ * @brief 发送JSON响应给HTTP客户端
+ *
+ * @param req HTTP请求句柄
+ * @param json_str JSON字符串
+ *
+ * @return ESP_OK成功, ESP_FAIL失败
+ */
+static esp_err_t send_json(httpd_req_t *req, const char *json_str)
+{
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, json_str, strlen(json_str));
+}
+
+/**
+ * @brief 提供根页面，包含HTML配置表单
+ *
+ * @param req HTTP请求句柄
+ *
+ * @return ESP_OK
+ */
+static esp_err_t root_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_send(req, s_html_page, strlen(s_html_page));
+    return ESP_OK;
+}
+
+/**
+ * @brief 处理WiFi扫描请求
+ *
+ * @param req HTTP请求句柄
+ *
+ * 扫描可用AP并返回JSON列表。阻塞模式。
+ */
+static esp_err_t scan_handler(httpd_req_t *req)
+{
+    wifi_ap_record_t *ap_records = malloc(sizeof(wifi_ap_record_t) * 20);
+    if (ap_records == NULL) {
+        return send_json(req, "{\"networks\":[],\"error\":\"memory\"}");
+    }
+
+    uint16_t ap_num = 20;
+    wifi_scan_config_t scan_config = { 
+        .show_hidden = false,
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE
+    };
+
+    esp_wifi_set_mode(WIFI_MODE_APSTA);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    
+    esp_err_t err = esp_wifi_scan_start(&scan_config, true);
+    
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Scan failed: %s", esp_err_to_name(err));
+        free(ap_records);
+        return send_json(req, "{\"networks\":[],\"error\":\"scan_failed\"}");
+    }
+
+    esp_wifi_scan_get_ap_records(&ap_num, ap_records);
+
+    char json_buf[4096];
+    int offset = 0;
+    offset = snprintf(json_buf, sizeof(json_buf), "{\"networks\":[");
+    for (int i = 0; i < ap_num && offset < (int)sizeof(json_buf) - 100; i++) {
+        if (i > 0) offset += snprintf(json_buf + offset, sizeof(json_buf) - offset, ",");
+        offset += snprintf(json_buf + offset, sizeof(json_buf) - offset,
+                         "{\"ssid\":\"%s\",\"rssi\":%d}",
+                         (char *)ap_records[i].ssid, (int)ap_records[i].rssi);
+    }
+    offset += snprintf(json_buf + offset, sizeof(json_buf) - offset, "]}");
+
+    esp_wifi_set_mode(WIFI_MODE_AP);
+    
+    free(ap_records);
+    return send_json(req, json_buf);
+}
+
+/**
+ * @brief 处理WiFi配置提交
+ *
+ * @param req HTTP请求句柄 (POST，JSON body)
+ *
+ * 解析JSON中的ssid/password，存入上下文，
+ * 然后通过prov_handle_config_received()触发连接流程。
+ */
+static esp_err_t config_handler(httpd_req_t *req)
+{
+    char buf[512];
+    prov_ctx_t *ctx = (prov_ctx_t *)req->user_ctx;
+    int ret = httpd_req_recv(req, buf, sizeof(buf) - 1);
+    if (ret <= 0) return send_json(req, "{\"success\":false}"), ESP_FAIL;
+    buf[ret] = '\0';
+
+    ESP_LOGI(TAG, "config_handler received (%d bytes): %s", ret, buf);
+
+    char ssid[64] = {0};
+    char password[128] = {0};
+    char *ssid_start = strstr(buf, "\"ssid\":\"");
+    char *pass_start = strstr(buf, "\"password\":\"");
+
+    if (ssid_start) {
+        ssid_start += 8;
+        char *end = strchr(ssid_start, '"');
+        if (end) {
+            int l = end - ssid_start;
+            if (l > 31) l = 31;
+            strncpy(ssid, ssid_start, l);
+        }
+    }
+    if (pass_start) {
+        pass_start += 12;
+        char *end = strchr(pass_start, '"');
+        ESP_LOGI(TAG, "Password parse: pass_start=%p, *pass_start='%c', end=%p, *end='%c'",
+                 pass_start, pass_start ? *pass_start : 0, end, end ? *end : 0);
+        if (end) {
+            int l = end - pass_start;
+            if (l > 63) l = 63;
+            strncpy(password, pass_start, l);
+        }
+    }
+
+    ESP_LOGI(TAG, "Parsed - ssid_start=%p, pass_start=%p", ssid_start, pass_start);
+    ESP_LOGI(TAG, "Parsed - ssid=%s, password=%s", ssid, password);
+
+    if (strlen(ssid) == 0) return send_json(req, "{\"success\":false,\"error\":\"ssid required\"}"), ESP_FAIL;
+
+    strncpy(ctx->ssid, ssid, sizeof(ctx->ssid) - 1);
+    strncpy(ctx->password, password, sizeof(ctx->password) - 1);
+    ctx->config_received = true;
+    ctx->has_nvs_config = true;
+
+    prov_set_state(ctx, PROV_STATE_CONFIG_RECEIVED);
+
+    ESP_LOGI(TAG, "Config received - SSID: %s, Password: %s*** (len:%d)", 
+             ssid, 
+             password[0] ? "***" : "(empty)", 
+             (int)strlen(password));
+
+    xTaskCreatePinnedToCore(prov_connect_task, "prov_connect", 8192, ctx, 5, NULL, 0);
+
+    return send_json(req, "{\"success\":true}");
+}
+
+/**
+ * @brief 返回当前配网状态
+ *
+ * @param req HTTP请求句柄
+ *
+ * @return JSON包含"state"字段
+ */
+static esp_err_t status_handler(httpd_req_t *req)
+{
+    prov_ctx_t *ctx = (prov_ctx_t *)req->user_ctx;
+    char json[128];
+    snprintf(json, sizeof(json), "{\"state\":\"%s\"}", prov_state_to_string(ctx->state));
+    return send_json(req, json);
+}
+
+/**
+ * @brief 清除存储的WiFi配置
+ *
+ * @param req HTTP请求句柄
+ *
+ * 清除NVS中的配置并重置上下文标志。
+ * 用于用户希望重新配置的场景。
+ */
+static esp_err_t clear_handler(httpd_req_t *req)
+{
+    prov_ctx_t *ctx = (prov_ctx_t *)req->user_ctx;
+    prov_nvs_clear_wifi_config();
+    ctx->has_nvs_config = false;
+    ctx->config_received = false;
+    prov_set_state(ctx, PROV_STATE_IDLE);
+    return send_json(req, "{\"success\":true}");
+}
+
+/**
+ * @brief 启动嵌入式HTTP服务器
+ *
+ * @param ctx 配网上下文
+ *
+ * @return HTTP服务器句柄，失败返回NULL
+ *
+ * 注册处理器：/, /api/scan, /api/config, /api/status, /api/clear
+ */
+static httpd_handle_t start_web_server(prov_ctx_t *ctx)
+{
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = CONFIG_EA_PROV_WEB_PORT;
+    config.max_uri_handlers = 8;
+    config.stack_size = 8192;
+
+    httpd_handle_t server = NULL;
+    if (httpd_start(&server, &config) != ESP_OK) {
+        ESP_LOGE(TAG, "httpd_start failed");
+        return NULL;
+    }
+
+    httpd_register_uri_handler(server, &(httpd_uri_t){ .uri = "/", .method = HTTP_GET, .handler = root_handler, .user_ctx = ctx });
+    httpd_register_uri_handler(server, &(httpd_uri_t){ .uri = "/api/scan", .method = HTTP_GET, .handler = scan_handler, .user_ctx = ctx });
+    httpd_register_uri_handler(server, &(httpd_uri_t){ .uri = "/api/config", .method = HTTP_POST, .handler = config_handler, .user_ctx = ctx });
+    httpd_register_uri_handler(server, &(httpd_uri_t){ .uri = "/api/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = ctx });
+    httpd_register_uri_handler(server, &(httpd_uri_t){ .uri = "/api/clear", .method = HTTP_POST, .handler = clear_handler, .user_ctx = ctx });
+
+    ESP_LOGI(TAG, "Web server started on port %d", CONFIG_EA_PROV_WEB_PORT);
+    return server;
+}
+
+static void stop_web_server(httpd_handle_t server)
+{
+    if (server) {
+        httpd_stop(server);
+    }
+}
+
+/**
+ * @brief WiFi事件处理器，用于STA连接事件
+ *
+ * @param arg 用户数据（未使用）
+ * @param event_base 事件基类（WIFI_EVENT或IP_EVENT）
+ * @param event_id 事件ID
+ * @param event_data 事件数据
+ *
+ * 捕获事件：
+ * - WIFI_EVENT_STA_DISCONNECTED: 设置DISCONNECTED标志
+ * - IP_EVENT_STA_GOT_IP: 设置CONNECTED标志
+ *
+ * 仅在活动连接尝试期间生效（retry_state == PROV_WIFI_RETRY_STATE_CONNECTING）。
+ */
+static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
+{
+    prov_ctx_t *ctx = s_prov_ctx;
+    
+    ESP_LOGI(TAG, "WiFi event: base=%s, id=%d, ctx=%p", event_base, event_id, (void *)ctx);
+    
+    if (ctx == NULL) return;
+
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *disconn = (wifi_event_sta_disconnected_t *)event_data;
+        ESP_LOGW(TAG, "WiFi disconnected, reason: %d", disconn->reason);
+        if (ctx->retry_state == PROV_WIFI_RETRY_STATE_CONNECTING) {
+            xEventGroupSetBits(ctx->event_group, PROV_EVENT_GROUP_BIT_DISCONNECTED);
+        }
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        if (ctx->retry_state == PROV_WIFI_RETRY_STATE_CONNECTING) {
+            xEventGroupSetBits(ctx->event_group, PROV_EVENT_GROUP_BIT_CONNECTED);
+        }
+    }
+}
+
+/**
+ * @brief 连接重试之间的指数退避延迟
+ *
+ * @param retry_count 当前重试次数（从0开始）
+ *
+ * 延迟序列：1s -> 2s -> 4s
+ */
+static void wifi_retry_delay(int retry_count)
+{
+    int delay_ms;
+    switch (retry_count) {
+        case 0: delay_ms = 1000; break;
+        case 1: delay_ms = 2000; break;
+        case 2: delay_ms = 4000; break;
+        default: delay_ms = 1000; break;
+    }
+    ESP_LOGI(TAG, "WiFi retry delay: %d ms", delay_ms);
+    vTaskDelay(pdMS_TO_TICKS(delay_ms));
+}
+
+/**
+ * @brief 尝试单次WiFi STA连接
+ *
+ * @param ctx 配网上下文
+ *
+ * @return EA_OK成功, EA_ERR_PROV_WIFI失败
+ *
+ * 初始化WiFi，注册事件处理器，设置STA配置，
+ * 等待CONNECTED或DISCONNECTED事件（10秒超时）。
+ */
+static ea_err_t wifi_connect_sta(prov_ctx_t *ctx)
+{
+    if (ctx == NULL || strlen(ctx->ssid) == 0) {
+        ESP_LOGE(TAG, "wifi_connect_sta: invalid params");
+        return EA_ERR_INVALID;
+    }
+
+    ESP_LOGI(TAG, "wifi_connect_sta: connecting to SSID=%s", ctx->ssid);
+
+    ensure_event_loop();
+    esp_netif_init();
+
+    wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    esp_err_t err = esp_wifi_init(&wifi_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi_init failed: %s", esp_err_to_name(err));
+        return EA_ERR_GENERIC;
+    }
+
+    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL);
+
+    esp_wifi_set_mode(WIFI_MODE_STA);
+
+    wifi_config_t sta_cfg = {
+        .sta = {
+            .threshold.authmode = WIFI_AUTH_WPA_WPA2_PSK,
+            .pmf_cfg.capable = true,
+            .pmf_cfg.required = false,
+        },
+    };
+    strncpy((char *)sta_cfg.sta.ssid, ctx->ssid, sizeof(sta_cfg.sta.ssid));
+    strncpy((char *)sta_cfg.sta.password, ctx->password, sizeof(sta_cfg.sta.password));
+
+    esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+
+    wifi_country_t country = {
+        .cc = "CN",
+        .schan = 1,
+        .nchan = 13,
+        .policy = WIFI_COUNTRY_POLICY_AUTO,
+    };
+    esp_wifi_set_country(&country);
+
+    err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_start failed: %s", esp_err_to_name(err));
+        return EA_ERR_GENERIC;
+    }
+
+    ESP_LOGI(TAG, "WiFi start success, initiating connection...");
+
+    err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_connect failed: %s", esp_err_to_name(err));
+    }
+
+    ctx->retry_state = PROV_WIFI_RETRY_STATE_CONNECTING;
+
+    EventBits_t bits = xEventGroupWaitBits(
+        ctx->event_group,
+        PROV_EVENT_GROUP_BIT_CONNECTED | PROV_EVENT_GROUP_BIT_DISCONNECTED,
+        pdFALSE,
+        pdFALSE,
+        pdMS_TO_TICKS(10000)
+    );
+
+    ctx->retry_state = PROV_WIFI_RETRY_STATE_DONE;
+
+    if (bits & PROV_EVENT_GROUP_BIT_CONNECTED) {
+        ESP_LOGI(TAG, "WiFi connected to: %s", ctx->ssid);
+        return EA_OK;
+    }
+
+    ESP_LOGW(TAG, "WiFi connection failed");
+    return EA_ERR_PROV_WIFI;
+}
+
+/**
+ * @brief 使用指数退避重试连接WiFi
+ *
+ * @param ctx 配网上下文
+ *
+ * @return EA_OK成功, EA_ERR_PROV_WIFI完全失败
+ *
+ * 最多尝试PROV_WIFI_RETRY_MAX（3次）连接，
+ * 每次间隔使用指数退避。设置最终状态为SUCCESS或FAILED。
+ */
+static ea_err_t prov_start_sta_connection(prov_ctx_t *ctx)
+{
+    if (ctx == NULL) return EA_ERR_INVALID;
+
+    esp_wifi_set_mode(WIFI_MODE_NULL);
+    esp_wifi_stop();
+    esp_wifi_deinit();
+
+    for (int retry = 0; retry < PROV_WIFI_RETRY_MAX; retry++) {
+        ctx->retry_count = retry;
+
+        prov_set_state(ctx, PROV_STATE_CONNECTING);
+
+        wifi_retry_delay(retry);
+
+        ea_err_t err = wifi_connect_sta(ctx);
+        if (err == EA_OK) {
+            prov_set_state(ctx, PROV_STATE_SUCCESS);
+            return EA_OK;
+        }
+
+        ESP_LOGW(TAG, "WiFi connection attempt %d failed, cleaning up...", retry + 1);
+        esp_wifi_set_mode(WIFI_MODE_NULL);
+        esp_wifi_stop();
+        esp_wifi_deinit();
+    }
+
+    prov_set_state(ctx, PROV_STATE_FAILED);
+    return EA_ERR_PROV_WIFI;
+}
+
+/**
+ * @brief 启动AP模式用于配网
+ *
+ * @param ctx 配网上下文
+ *
+ * @return EA_OK成功，错误码失败
+ *
+ * 创建AP netif，初始化WiFi，使用配置的SSID/password/channel启动AP。
+ */
+static ea_err_t prov_start_ap_mode(prov_ctx_t *ctx)
+{
+    if (ctx == NULL) return EA_ERR_INVALID;
+
+    ensure_event_loop();
+    esp_netif_init();
+    ctx->ap_netif = esp_netif_create_default_wifi_ap();
+    if (ctx->ap_netif == NULL) {
+        ESP_LOGE(TAG, "esp_netif_create_default_wifi_ap failed");
+        return EA_ERR_GENERIC;
+    }
+
+    wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    esp_wifi_init(&wifi_cfg);
+
+    wifi_config_t ap_cfg = {
+        .ap = {
+            .ssid = CONFIG_EA_PROV_AP_SSID,
+            .ssid_len = (uint8_t)strlen(CONFIG_EA_PROV_AP_SSID),
+            .password = CONFIG_EA_PROV_AP_PASSWORD,
+            .channel = CONFIG_EA_PROV_AP_CHANNEL,
+            .max_connection = 4,
+            .authmode = WIFI_AUTH_WPA_WPA2_PSK,
+        },
+    };
+
+    esp_wifi_set_mode(WIFI_MODE_AP);
+    esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+    esp_wifi_start();
+
+    ESP_LOGI(TAG, "AP started: %s", CONFIG_EA_PROV_AP_SSID);
+    return EA_OK;
+}
+
+/**
+ * @brief STA连接失败后回退到AP模式
+ *
+ * @param ctx 配网上下文
+ *
+ * 停止STA，销毁STA netif，注销事件处理器，
+ * 然后启动AP模式和Web服务器。状态变为WAITING。
+ */
+static void prov_recover_to_ap(prov_ctx_t *ctx)
+{
+    if (ctx == NULL) return;
+
+    ESP_LOGI(TAG, "Recovering to AP mode");
+
+    esp_wifi_stop();
+    esp_wifi_deinit();
+
+    if (ctx->sta_netif) {
+        esp_netif_dhcpc_stop(ctx->sta_netif);
+        esp_netif_destroy(ctx->sta_netif);
+        ctx->sta_netif = NULL;
+    }
+
+    esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler);
+    esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler);
+
+    if (prov_start_ap_mode(ctx) == EA_OK) {
+        ctx->http_server = start_web_server(ctx);
+        prov_set_state(ctx, PROV_STATE_WAITING);
+    } else {
+        prov_set_state(ctx, PROV_STATE_FAILED);
+    }
+}
+
+/**
+ * @brief 处理新收到的WiFi配置
+ *
+ * @param ctx 配网上下文
+ *
+ * 异步任务处理WiFi配置和连接。
+ * 在独立任务中执行，停止AP/Web服务器，保存配置到NVS，然后尝试STA连接。
+ * STA连接失败时回退到AP模式。
+ */
+static void prov_connect_task(void *pvParameters)
+{
+    prov_ctx_t *ctx = (prov_ctx_t *)pvParameters;
+    if (ctx == NULL) {
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "prov_connect_task: ssid=%s, password=%s", ctx->ssid, ctx->password);
+
+    if (ctx->http_server) {
+        ESP_LOGI(TAG, "Stopping HTTP server...");
+        stop_web_server(ctx->http_server);
+        ctx->http_server = NULL;
+    }
+
+    ESP_LOGI(TAG, "Stopping WiFi...");
+    esp_wifi_stop();
+    esp_wifi_deinit();
+
+    if (ctx->ap_netif) {
+        ESP_LOGI(TAG, "Destroying AP netif...");
+        esp_netif_destroy(ctx->ap_netif);
+        ctx->ap_netif = NULL;
+    }
+
+    ESP_LOGI(TAG, "Saving config to NVS...");
+    if (prov_nvs_save_wifi_config(ctx->ssid, ctx->password) != EA_OK) {
+        ESP_LOGE(TAG, "Failed to save WiFi config to NVS");
+    }
+
+    ESP_LOGI(TAG, "Starting STA connection...");
+    if (prov_start_sta_connection(ctx) != EA_OK) {
+        ESP_LOGW(TAG, "STA connection failed, falling back to AP mode");
+        prov_recover_to_ap(ctx);
+    }
+
+    vTaskDelete(NULL);
+}
+
+/**
+ * @brief 根据NVS状态处理配网启动
+ *
+ * @param ctx 配网上下文
+ *
+ * 决策树：
+ * 1. NVS有配置 -> 加载并尝试STA连接
+ *    - STA成功: state = SUCCESS
+ *    - STA失败: 回退到AP模式 (state = WAITING)
+ * 2. NVS为空 -> 启动AP模式 (state = WAITING)
+ */
+static void prov_handle_start(prov_ctx_t *ctx)
+{
+    if (ctx == NULL) return;
+
+    prov_set_state(ctx, PROV_STATE_STARTING);
+
+    if (ctx->has_nvs_config) {
+        if (prov_nvs_load_wifi_config(ctx->ssid, sizeof(ctx->ssid), ctx->password, sizeof(ctx->password)) == EA_OK) {
+            ESP_LOGI(TAG, "Loaded WiFi config from NVS: %s", ctx->ssid);
+            ctx->config_received = true;
+
+            if (prov_start_sta_connection(ctx) != EA_OK) {
+                ESP_LOGW(TAG, "NVS WiFi connection failed, falling back to AP mode");
+                if (prov_start_ap_mode(ctx) == EA_OK) {
+                    ctx->http_server = start_web_server(ctx);
+                    prov_set_state(ctx, PROV_STATE_WAITING);
+                }
+            }
+        } else {
+            ESP_LOGW(TAG, "Failed to load WiFi config from NVS");
+            ctx->has_nvs_config = false;
+            if (prov_start_ap_mode(ctx) == EA_OK) {
+                ctx->http_server = start_web_server(ctx);
+                prov_set_state(ctx, PROV_STATE_WAITING);
+            }
+        }
+    } else {
+        if (prov_start_ap_mode(ctx) == EA_OK) {
+            ctx->http_server = start_web_server(ctx);
+            prov_set_state(ctx, PROV_STATE_WAITING);
+        }
+    }
+}
+
+/**
+ * @brief 初始化配网上下文
+ *
+ * @return 配网上下文指针，失败返回NULL
+ *
+ * 分配上下文内存，初始化事件组，检查NVS是否有WiFi配置。
+ */
+prov_ctx_t *prov_init(void)
+{
+    prov_ctx_t *ctx = calloc(1, sizeof(prov_ctx_t));
+    if (ctx == NULL) return NULL;
+
+    ctx->state = PROV_STATE_IDLE;
+    ctx->event_group = xEventGroupCreate();
+    ctx->http_server = NULL;
+    ctx->ap_netif = NULL;
+    ctx->sta_netif = NULL;
+    ctx->retry_state = PROV_WIFI_RETRY_STATE_IDLE;
+
+    ctx->has_nvs_config = prov_nvs_has_wifi_config();
+    ESP_LOGI(TAG, "NVS has WiFi config: %s", ctx->has_nvs_config ? "yes" : "no");
+
+    s_prov_ctx = ctx;
+    return ctx;
+}
+
+static esp_err_t ensure_event_loop(void)
+{
+    static bool s_event_loop_created = false;
+    if (!s_event_loop_created) {
+        esp_err_t err = esp_event_loop_create_default();
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGE(TAG, "esp_event_loop_create_default failed: %s", esp_err_to_name(err));
+            return err;
+        }
+        if (err == ESP_OK) {
+            s_event_loop_created = true;
+        }
+    }
+    return ESP_OK;
+}
+
+/**
+ * @brief 反初始化配网上下文
+ *
+ * @param ctx 配网上下文
+ *
+ * 停止配网，删除事件组，释放内存。
+ */
+void prov_deinit(prov_ctx_t *ctx)
+{
+    if (ctx == NULL) return;
+
+    prov_stop(ctx);
+
+    if (ctx->event_group) {
+        vEventGroupDelete(ctx->event_group);
+    }
+
+    s_prov_ctx = NULL;
+    free(ctx);
+}
+
+/**
+ * @brief 启动配网流程
+ *
+ * @param ctx 配网上下文
+ *
+ * @return EA_OK成功，EA_ERR_INVALID参数无效
+ *
+ * 根据NVS配置状态决定启动AP模式还是直接连接STA。
+ */
+ea_err_t prov_start(prov_ctx_t *ctx)
+{
+    if (ctx == NULL) return EA_ERR_INVALID;
+
+    prov_handle_start(ctx);
+    return EA_OK;
+}
+
+/**
+ * @brief 停止配网，释放资源
+ *
+ * @param ctx 配网上下文
+ *
+ * 停止Web服务器、WiFi，销毁netif，重置状态。
+ */
+void prov_stop(prov_ctx_t *ctx)
+{
+    if (ctx == NULL) return;
+
+    if (ctx->http_server) {
+        stop_web_server(ctx->http_server);
+        ctx->http_server = NULL;
+    }
+
+    esp_wifi_stop();
+    esp_wifi_deinit();
+
+    if (ctx->ap_netif) {
+        esp_netif_dhcps_stop(ctx->ap_netif);
+        esp_netif_destroy(ctx->ap_netif);
+        ctx->ap_netif = NULL;
+    }
+
+    if (ctx->sta_netif) {
+        esp_netif_destroy(ctx->sta_netif);
+        ctx->sta_netif = NULL;
+    }
+
+    ctx->state = PROV_STATE_IDLE;
+    prov_set_state(ctx, PROV_STATE_IDLE);
+}
+
+/**
+ * @brief 检查是否有WiFi配置
+ *
+ * @param ctx 配网上下文
+ *
+ * @return true有配置，false无配置
+ *
+ * 检查上下文中的config_received标志或NVS中是否有配置。
+ */
+bool prov_has_wifi_config(prov_ctx_t *ctx)
+{
+    if (ctx == NULL) return false;
+    if (ctx->config_received) return true;
+    return prov_nvs_has_wifi_config();
+}
+
+/**
+ * @brief 获取WiFi配置
+ *
+ * @param ctx 配网上下文
+ * @param config 输出参数，WiFi配置结构体指针
+ *
+ * @return EA_OK成功，EA_ERR_INVALID参数无效，EA_ERR_STATE无配置
+ *
+ * 从上下文或NVS获取SSID和密码。
+ */
+ea_err_t prov_get_wifi_config(prov_ctx_t *ctx, prov_wifi_config_t *config)
+{
+    if (ctx == NULL || config == NULL) return EA_ERR_INVALID;
+    if (!ctx->config_received && !ctx->has_nvs_config) return EA_ERR_STATE;
+
+    memset(config, 0, sizeof(*config));
+
+    if (ctx->config_received) {
+        strncpy(config->ssid, ctx->ssid, sizeof(config->ssid) - 1);
+        strncpy(config->password, ctx->password, sizeof(config->password) - 1);
+    } else if (ctx->has_nvs_config) {
+        return prov_nvs_load_wifi_config(config->ssid, sizeof(config->ssid), config->password, sizeof(config->password));
+    }
+
+    return EA_OK;
+}
+
+/**
+ * @brief 等待收到WiFi配置
+ *
+ * @param ctx 配网上下文
+ * @param timeout_ms 超时时间（毫秒），0表示无限等待
+ *
+ * @return EA_OK配网完成，EA_ERR_INVALID参数无效，EA_ERR_TIMEOUT超时
+ *
+ * 轮询等待配网状态变为终态（SUCCESS/FAILED/WAITING）。
+ * WAITING表示连接失败后回退到AP模式，等待用户重新配置。
+ */
+ea_err_t prov_wait_for_config(prov_ctx_t *ctx, uint32_t timeout_ms)
+{
+    if (ctx == NULL) return EA_ERR_INVALID;
+
+    uint32_t start = xTaskGetTickCount();
+    while (ctx->state == PROV_STATE_CONFIG_RECEIVED || ctx->state == PROV_STATE_CONNECTING) {
+        if (timeout_ms > 0 && (xTaskGetTickCount() - start) > pdMS_TO_TICKS(timeout_ms)) {
+            return EA_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    return EA_OK;
+}
+
+/**
+ * @brief 获取当前配网状态
+ *
+ * @param ctx 配网上下文
+ *
+ * @return 当前状态，ctx为NULL时返回PROV_STATE_IDLE
+ */
+prov_state_t prov_get_state(prov_ctx_t *ctx)
+{
+    return ctx ? ctx->state : PROV_STATE_IDLE;
+}
+
+/**
+ * @brief 注册状态变化回调
+ *
+ * @param ctx 配网上下文
+ * @param cb 回调函数
+ * @param user_data 用户数据
+ *
+ * 注册的回调会在状态变化时被调用。
+ */
+void prov_set_state_callback(prov_ctx_t *ctx, prov_state_callback_t cb, void *user_data)
+{
+    if (ctx) {
+        ctx->state_cb = cb;
+        ctx->user_data = user_data;
+    }
+}
+
+/**
+ * @brief 将配网状态转换为字符串
+ *
+ * @param state 配网状态
+ *
+ * @return 状态对应的字符串表示
+ *
+ * 用于日志输出和调试。
+ */
+const char *prov_state_to_string(prov_state_t state)
+{
+    switch (state) {
+        case PROV_STATE_IDLE: return "IDLE";
+        case PROV_STATE_STARTING: return "STARTING";
+        case PROV_STATE_WAITING: return "WAITING";
+        case PROV_STATE_CONFIG_RECEIVED: return "CONFIG_RECEIVED";
+        case PROV_STATE_CONNECTING: return "CONNECTING";
+        case PROV_STATE_SUCCESS: return "SUCCESS";
+        case PROV_STATE_FAILED: return "FAILED";
+        default: return "UNKNOWN";
+    }
+}
+
+/**
+ * @brief 清除存储的WiFi配置
+ *
+ * @return EA_OK成功，错误码失败
+ *
+ * 清除NVS中的WiFi配置，重置上下文标志。
+ */
+ea_err_t prov_clear_config(void)
+{
+    ea_err_t err = prov_nvs_clear_wifi_config();
+    if (s_prov_ctx) {
+        s_prov_ctx->has_nvs_config = false;
+        s_prov_ctx->config_received = false;
+    }
+    return err;
+}
+
+/**
+ * @brief 保存WiFi配置到NVS
+ *
+ * @param ssid WiFi SSID
+ * @param password WiFi密码
+ *
+ * @return EA_OK成功，EA_ERR_STORAGE_WRITE失败
+ */
+ea_err_t prov_nvs_save_wifi_config(const char *ssid, const char *password)
+{
+    nvs_handle_t nvs_handle;
+    esp_err_t err = nvs_open(PROV_NVS_NAMESPACE, NVS_READWRITE, &nvs_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_open failed: %s", esp_err_to_name(err));
+        return EA_ERR_STORAGE_WRITE;
+    }
+
+    err = nvs_set_str(nvs_handle, PROV_NVS_KEY_SSID, ssid);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_set_str ssid failed: %s", esp_err_to_name(err));
+        nvs_close(nvs_handle);
+        return EA_ERR_STORAGE_WRITE;
+    }
+
+    err = nvs_set_str(nvs_handle, PROV_NVS_KEY_PASS, password);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_set_str password failed: %s", esp_err_to_name(err));
+        nvs_close(nvs_handle);
+        return EA_ERR_STORAGE_WRITE;
+    }
+
+    err = nvs_commit(nvs_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_commit failed: %s", esp_err_to_name(err));
+        nvs_close(nvs_handle);
+        return EA_ERR_STORAGE_WRITE;
+    }
+
+    nvs_close(nvs_handle);
+    ESP_LOGI(TAG, "WiFi config saved to NVS");
+    return EA_OK;
+}
+
+/**
+ * @brief 从NVS加载WiFi配置
+ *
+ * @param ssid 输出参数，SSID缓冲区
+ * @param ssid_len SSID缓冲区长度
+ * @param password 输出参数，密码缓冲区
+ * @param pass_len 密码缓冲区长度
+ *
+ * @return EA_OK成功，EA_ERR_STORAGE_READ失败
+ */
+ea_err_t prov_nvs_load_wifi_config(char *ssid, size_t ssid_len, char *password, size_t pass_len)
+{
+    nvs_handle_t nvs_handle;
+    esp_err_t err = nvs_open(PROV_NVS_NAMESPACE, NVS_READONLY, &nvs_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_open failed: %s", esp_err_to_name(err));
+        return EA_ERR_STORAGE_READ;
+    }
+
+    size_t required_len = ssid_len;
+    err = nvs_get_str(nvs_handle, PROV_NVS_KEY_SSID, ssid, &required_len);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_get_str ssid failed: %s", esp_err_to_name(err));
+        nvs_close(nvs_handle);
+        return EA_ERR_STORAGE_READ;
+    }
+
+    required_len = pass_len;
+    err = nvs_get_str(nvs_handle, PROV_NVS_KEY_PASS, password, &required_len);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "nvs_get_str password failed: %s", esp_err_to_name(err));
+        nvs_close(nvs_handle);
+        return EA_ERR_STORAGE_READ;
+    }
+
+    nvs_close(nvs_handle);
+    ESP_LOGI(TAG, "WiFi config loaded from NVS: ssid=%s", ssid);
+    return EA_OK;
+}
+
+/**
+ * @brief 清除NVS中的WiFi配置
+ *
+ * @return EA_OK成功，EA_ERR_STORAGE_WRITE失败
+ */
+ea_err_t prov_nvs_clear_wifi_config(void)
+{
+    nvs_handle_t nvs_handle;
+    esp_err_t err = nvs_open(PROV_NVS_NAMESPACE, NVS_READWRITE, &nvs_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_open failed: %s", esp_err_to_name(err));
+        return EA_ERR_STORAGE_WRITE;
+    }
+
+    err = nvs_erase_key(nvs_handle, PROV_NVS_KEY_SSID);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "nvs_erase_key ssid failed: %s", esp_err_to_name(err));
+        nvs_close(nvs_handle);
+        return EA_ERR_STORAGE_WRITE;
+    }
+
+    err = nvs_erase_key(nvs_handle, PROV_NVS_KEY_PASS);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "nvs_erase_key password failed: %s", esp_err_to_name(err));
+        nvs_close(nvs_handle);
+        return EA_ERR_STORAGE_WRITE;
+    }
+
+    err = nvs_commit(nvs_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_commit failed: %s", esp_err_to_name(err));
+        nvs_close(nvs_handle);
+        return EA_ERR_STORAGE_WRITE;
+    }
+
+    nvs_close(nvs_handle);
+    ESP_LOGI(TAG, "WiFi config cleared from NVS");
+    return EA_OK;
+}
+
+/**
+ * @brief 检查NVS中是否有WiFi配置
+ *
+ * @return true有配置，false无配置
+ */
+bool prov_nvs_has_wifi_config(void)
+{
+    nvs_handle_t nvs_handle;
+    esp_err_t err = nvs_open(PROV_NVS_NAMESPACE, NVS_READONLY, &nvs_handle);
+    if (err != ESP_OK) {
+        return false;
+    }
+
+    size_t required_len = 0;
+    err = nvs_get_str(nvs_handle, PROV_NVS_KEY_SSID, NULL, &required_len);
+    nvs_close(nvs_handle);
+
+    if (err == ESP_ERR_NVS_NOT_FOUND || required_len == 0) {
+        return false;
+    }
+
+    return (err == ESP_OK);
+}

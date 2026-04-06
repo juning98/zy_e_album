@@ -1,0 +1,20 @@
+menu "Utils Configuration"
+
+config EA_LOG_LEVEL
+    int "Default log level"
+    default 3
+    range 0 5
+    help
+        0=NONE, 1=ERROR, 2=WARN, 3=INFO, 4=DEBUG, 5=VERBOSE
+
+config EA_LOG_TAG_ENABLE
+    bool "Enable log tag prefix"
+    default y
+
+config EA_CRC32_USE_HW
+    bool "Use hardware CRC32"
+    default n
+    help
+        Use ESP32 CRC hardware peripheral if available
+
+endmenu
