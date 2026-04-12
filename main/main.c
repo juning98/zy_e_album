@@ -13,6 +13,7 @@
 
 #include "ea_log.h"
 #include "prov.h"
+#include "display.h"
 
 static const char *TAG = "main";
 
@@ -53,6 +54,87 @@ typedef enum {
 static volatile button_event_t s_button_event = BUTTON_EVENT_NONE;
 
 /**
+ * @brief 显示配网信息
+ *
+ * 在屏幕上显示：
+ *   - 标题
+ *   - 操作指引
+ *   - WiFi SSID
+ *   - 密码
+ *   - 配网地址
+ */
+static void display_provisioning_info(void)
+{
+    if (display_init(NULL, NULL) != EA_OK) {
+        ESP_LOGE(TAG, "Display init failed");
+        return;
+    }
+
+    ea_err_t err = display_fill_screen(DISPLAY_COLOR_WHITE, true);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "display_fill_screen failed: %d", err);
+        return;
+    }
+
+    display_draw_text(160, 56, "Welcome to", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text(164, 80, "ZyE Album", DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+
+    display_draw_hline(40, 120, 360, DISPLAY_COLOR_BLACK);
+
+    display_draw_text(72, 152, "Connect to AP and open", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text(108, 172, "http://192.168.4.1", DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+
+    display_draw_hline(40, 214, 360, DISPLAY_COLOR_BLACK);
+
+    display_draw_text(56, 248, "WiFi:", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text(112, 248, CONFIG_EA_PROV_AP_SSID, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+
+    display_draw_text(56, 276, "Password:", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text(144, 276, CONFIG_EA_PROV_AP_PASSWORD, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+
+    display_draw_hline(40, 324, 360, DISPLAY_COLOR_BLACK);
+    display_draw_text(80, 350, "Long press BOOT 3s", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text(120, 370, "to reconfigure", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+
+    err = display_update(true, 30000);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "display_update failed: %d", err);
+        return;
+    }
+    ESP_LOGI(TAG, "Provisioning info displayed");
+}
+
+/**
+ * @brief 显示连接成功信息
+ */
+static void display_success_info(void)
+{
+    if (display_init(NULL, NULL) != EA_OK) {
+        ESP_LOGE(TAG, "Display init failed");
+        return;
+    }
+
+    ea_err_t err = display_fill_screen(DISPLAY_COLOR_WHITE, true);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "display_fill_screen failed: %d", err);
+        return;
+    }
+
+    display_draw_text(160, 80, "Welcome to", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text(164, 104, "ZyE Album", DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+
+    display_draw_hline(40, 160, 360, DISPLAY_COLOR_GREEN);
+    display_draw_text(108, 192, "WiFi Connected!", DISPLAY_COLOR_GREEN, DISPLAY_COLOR_WHITE);
+
+    err = display_update(true, 30000);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "display_update failed: %d", err);
+        return;
+    }
+    ESP_LOGI(TAG, "Success info displayed");
+}
+
+/**
  * @brief 配网状态变化回调
  *
  * @param state 新配网状态
@@ -69,10 +151,14 @@ static void prov_state_cb(prov_state_t state, void *user_data)
 
     if (state == PROV_STATE_SUCCESS) {
         ESP_LOGI(TAG, "WiFi connected successfully!");
+        display_success_info();
     } else if (state == PROV_STATE_FAILED) {
         ESP_LOGW(TAG, "WiFi connection failed, waiting for reconfiguration...");
+        display_provisioning_info();
     } else if (state == PROV_STATE_CONFIG_RECEIVED) {
         ESP_LOGI(TAG, "WiFi config received, connecting...");
+    } else if (state == PROV_STATE_WAITING) {
+        display_provisioning_info();
     }
 }
 

@@ -17,16 +17,16 @@
 /**
  * @brief 简化日志宏，使用方式类似 ESP_LOG
  *
- * 使用方法：在每个 .c 文件中定义 TAG，然后直接使用
+ * 使用方法：直接传入 TAG 参数
  * 示例：
  *   static const char *TAG = "my_component";
- *   EA_LOGI("Hello %s", "world");
+ *   EA_LOGI(TAG, "Hello %s", "world");
  */
-#define EA_LOGE(format, ...) ESP_LOGE(TAG, format, ##__VA_ARGS__)
-#define EA_LOGW(format, ...) ESP_LOGW(TAG, format, ##__VA_ARGS__)
-#define EA_LOGI(format, ...) ESP_LOGI(TAG, format, ##__VA_ARGS__)
-#define EA_LOGD(format, ...) ESP_LOGD(TAG, format, ##__VA_ARGS__)
-#define EA_LOGV(format, ...) ESP_LOGV(TAG, format, ##__VA_ARGS__)
+#define EA_LOGE(tag, format, ...) ESP_LOGE(tag, format, ##__VA_ARGS__)
+#define EA_LOGW(tag, format, ...) ESP_LOGW(tag, format, ##__VA_ARGS__)
+#define EA_LOGI(tag, format, ...) ESP_LOGI(tag, format, ##__VA_ARGS__)
+#define EA_LOGD(tag, format, ...) ESP_LOGD(tag, format, ##__VA_ARGS__)
+#define EA_LOGV(tag, format, ...) ESP_LOGV(tag, format, ##__VA_ARGS__)
 
 /**
  * @brief 带错误码的日志宏
@@ -34,10 +34,10 @@
  * 示例：
  *   ea_err_t err = some_function();
  *   if (err != EA_OK) {
- *       EA_LOGI_ERR(err, "Operation failed");
+ *       EA_LOGE_ERR(TAG, err, "Operation failed");
  *   }
  */
-#define EA_LOGE_ERR(err, format, ...) \
-    ESP_LOGE(TAG, format " (err=0x%" PRIX32 ")", ##__VA_ARGS__, (uint32_t)(err))
+#define EA_LOGE_ERR(tag, err, format, ...) \
+    ESP_LOGE(tag, format " (err=0x%" PRIX32 ")", ##__VA_ARGS__, (uint32_t)(err))
 
 #endif

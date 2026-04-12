@@ -1,0 +1,90 @@
+menu "Display Configuration"
+
+    config EA_DISPLAY_WIDTH
+        int "Screen width (pixels)"
+        default 400
+        help
+            Horizontal resolution of the e-paper display.
+
+    config EA_DISPLAY_HEIGHT
+        int "Screen height (pixels)"
+        default 600
+        help
+            Vertical resolution of the e-paper display.
+
+    config EA_DISPLAY_QUEUE_DEPTH
+        int "Display task queue depth"
+        default 4
+        help
+            Number of refresh requests that can be buffered.
+
+    config EA_DISPLAY_TASK_STACK
+        int "Display task stack size (bytes)"
+        default 6144
+        help
+            Stack size for the display task.
+
+    config EA_DISPLAY_REFRESH_RETRY_MAX
+        int "Max refresh retry attempts"
+        default 3
+        help
+            Maximum number of retry attempts for a failed refresh.
+
+    menu "E-Paper Driver Settings"
+        config EA_EPD_SPI_FREQ_HZ
+            int "SPI clock frequency (Hz)"
+            default 4000000
+            help
+                SPI bus clock frequency for e-paper communication.
+
+        config EA_EPD_PIN_MOSI
+            int "GPIO for MOSI"
+            default 8
+            help
+                GPIO pin connected to SPI MOSI.
+
+        config EA_EPD_PIN_SCLK
+            int "GPIO for SCLK"
+            default 9
+            help
+                GPIO pin connected to SPI clock.
+
+        config EA_EPD_PIN_CS
+            int "GPIO for CS"
+            default 10
+            help
+                GPIO pin for chip select.
+
+        config EA_EPD_PIN_DC
+            int "GPIO for DC (Data/Command)"
+            default 11
+            help
+                GPIO pin for data/command selection.
+
+        config EA_EPD_PIN_RST
+            int "GPIO for RST (Reset)"
+            default 12
+            help
+                GPIO pin for hardware reset.
+
+        config EA_EPD_PIN_BUSY
+            int "GPIO for BUSY"
+            default 13
+            help
+                GPIO pin for busy status detection.
+
+        config EA_EPD_BUSY_ACTIVE_LEVEL
+            int "BUSY active level"
+            range 0 1
+            default 0
+            help
+                BUSY pin active level: 0 means low-active, 1 means high-active.
+
+        config EA_EPD_BUSY_TIMEOUT_MS
+            int "Busy pin wait timeout (ms)"
+            default 20000
+            help
+                Maximum time to wait for BUSY pin to clear.
+    endmenu
+
+endmenu

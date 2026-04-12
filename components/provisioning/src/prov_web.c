@@ -409,6 +409,46 @@ static httpd_handle_t start_web_server(prov_ctx_t *ctx)
     return server;
 }
 
+/**
+ * @brief 停止嵌入式HTTP服务器
+ *
+ * @param server HTTP服务器句柄
+ */
+static void stop_web_server(httpd_handle_t server);
+
+/**
+ * @brief 安全启动Web服务器（带重试）
+ *
+ * @param ctx 配网上下文
+ *
+ * @return 成功返回true，失败返回false
+ */
+static bool prov_start_web_server_safe(prov_ctx_t *ctx)
+{
+    if (ctx == NULL) {
+        return false;
+    }
+
+    if (ctx->http_server != NULL) {
+        ESP_LOGW(TAG, "HTTP server already exists, restarting...");
+        stop_web_server(ctx->http_server);
+        ctx->http_server = NULL;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+
+    for (int i = 0; i < 3; i++) {
+        ctx->http_server = start_web_server(ctx);
+        if (ctx->http_server != NULL) {
+            return true;
+        }
+
+        ESP_LOGW(TAG, "Start web server failed, retry %d/3", i + 1);
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+
+    return false;
+}
+
 static void stop_web_server(httpd_handle_t server)
 {
     if (server) {
@@ -666,11 +706,24 @@ static ea_err_t prov_start_ap_mode(prov_ctx_t *ctx)
     if (ctx == NULL) return EA_ERR_INVALID;
 
     ensure_event_loop();
-    esp_netif_init();
-    ctx->ap_netif = esp_netif_create_default_wifi_ap();
-    if (ctx->ap_netif == NULL) {
-        ESP_LOGE(TAG, "esp_netif_create_default_wifi_ap failed");
+    esp_err_t netif_err = esp_netif_init();
+    if (netif_err != ESP_OK && netif_err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "esp_netif_init failed: %s", esp_err_to_name(netif_err));
         return EA_ERR_GENERIC;
+    }
+
+    if (ctx->ap_netif == NULL) {
+        esp_netif_t *existing_ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+        if (existing_ap != NULL) {
+            ESP_LOGW(TAG, "AP netif already exists, using existing one");
+            ctx->ap_netif = existing_ap;
+        } else {
+            ctx->ap_netif = esp_netif_create_default_wifi_ap();
+            if (ctx->ap_netif == NULL) {
+                ESP_LOGE(TAG, "esp_netif_create_default_wifi_ap failed");
+                return EA_ERR_GENERIC;
+            }
+        }
     }
 
     esp_err_t err = ensure_wifi_inited();
@@ -723,8 +776,11 @@ static void prov_recover_to_ap(prov_ctx_t *ctx)
     esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, s_instance_ip_event);
 
     if (prov_start_ap_mode(ctx) == EA_OK) {
-        ctx->http_server = start_web_server(ctx);
-        prov_set_state(ctx, PROV_STATE_WAITING);
+        if (prov_start_web_server_safe(ctx)) {
+            prov_set_state(ctx, PROV_STATE_WAITING);
+        } else {
+            prov_set_state(ctx, PROV_STATE_FAILED);
+        }
     } else {
         prov_set_state(ctx, PROV_STATE_FAILED);
     }
@@ -804,22 +860,31 @@ static void prov_handle_start(prov_ctx_t *ctx)
             if (prov_start_sta_connection(ctx) != EA_OK) {
                 ESP_LOGW(TAG, "NVS WiFi connection failed, falling back to AP mode");
                 if (prov_start_ap_mode(ctx) == EA_OK) {
-                    ctx->http_server = start_web_server(ctx);
-                    prov_set_state(ctx, PROV_STATE_WAITING);
+                    if (prov_start_web_server_safe(ctx)) {
+                        prov_set_state(ctx, PROV_STATE_WAITING);
+                    } else {
+                        prov_set_state(ctx, PROV_STATE_FAILED);
+                    }
                 }
             }
         } else {
             ESP_LOGW(TAG, "Failed to load WiFi config from NVS");
             ctx->has_nvs_config = false;
             if (prov_start_ap_mode(ctx) == EA_OK) {
-                ctx->http_server = start_web_server(ctx);
-                prov_set_state(ctx, PROV_STATE_WAITING);
+                if (prov_start_web_server_safe(ctx)) {
+                    prov_set_state(ctx, PROV_STATE_WAITING);
+                } else {
+                    prov_set_state(ctx, PROV_STATE_FAILED);
+                }
             }
         }
     } else {
         if (prov_start_ap_mode(ctx) == EA_OK) {
-            ctx->http_server = start_web_server(ctx);
-            prov_set_state(ctx, PROV_STATE_WAITING);
+            if (prov_start_web_server_safe(ctx)) {
+                prov_set_state(ctx, PROV_STATE_WAITING);
+            } else {
+                prov_set_state(ctx, PROV_STATE_FAILED);
+            }
         }
     }
 }
@@ -906,6 +971,15 @@ void prov_deinit(prov_ctx_t *ctx)
 ea_err_t prov_start(prov_ctx_t *ctx)
 {
     if (ctx == NULL) return EA_ERR_INVALID;
+
+    /**
+     * 避免重复启动配网导致 AP netif 重复创建。
+     * 若已处于配网等待态且 AP/Web 已就绪，直接返回成功。
+     */
+    if (ctx->state == PROV_STATE_WAITING && ctx->ap_netif != NULL && ctx->http_server != NULL) {
+        ESP_LOGI(TAG, "Provisioning already running, skip restart");
+        return EA_OK;
+    }
 
     prov_handle_start(ctx);
     return EA_OK;
