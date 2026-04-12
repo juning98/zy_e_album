@@ -1,0 +1,8 @@
+## IDF Component Manager Configuration
+## https://docs.espressif.com/projects/idf-component-manager/en/latest/index.html
+
+version: "1.0.0"
+description: ESP32 Album Provisioning Component
+
+dependencies:
+  espressif/cjson: "^1.7.19"

@@ -2,6 +2,7 @@
 #include "prov_impl.h"
 
 #include <string.h>
+#include <stdlib.h>
 
 #include "esp_err.h"
 #include "esp_http_server.h"
@@ -12,6 +13,7 @@
 #include "esp_mac.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include <cJSON.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
@@ -37,7 +39,12 @@ static const char *TAG = "prov";
 #define PROV_EVENT_GROUP_BIT_CONNECTED (1 << 0)
 #define PROV_EVENT_GROUP_BIT_DISCONNECTED (1 << 1)
 
-#define PROV_WIFI_RETRY_MAX 3
+#define PROV_WEB_SERVER_STACK_SIZE 8192
+#define PROV_CONNECT_TASK_STACK_SIZE 8192
+#define PROV_CONNECT_TASK_PRIORITY 5
+#define PROV_CONNECT_TASK_CORE 0
+#define PROV_POLL_INTERVAL_MS 100
+#define PROV_WIFI_CONNECT_TIMEOUT_MS 10000
 
 typedef enum {
     PROV_WIFI_RETRY_STATE_IDLE = 0,
@@ -63,6 +70,10 @@ typedef struct prov_ctx_t {
 } prov_ctx_t;
 
 static prov_ctx_t *s_prov_ctx = NULL;
+
+static esp_event_handler_instance_t s_instance_wifi_event;
+static esp_event_handler_instance_t s_instance_ip_event;
+static bool s_wifi_inited = false;
 
 static void prov_connect_task(void *pvParameters);
 static esp_err_t ensure_event_loop(void);
@@ -230,16 +241,16 @@ static esp_err_t scan_handler(httpd_req_t *req)
     }
 
     uint16_t ap_num = 20;
-    wifi_scan_config_t scan_config = { 
+    wifi_scan_config_t scan_config = {
         .show_hidden = false,
         .scan_type = WIFI_SCAN_TYPE_ACTIVE
     };
 
     esp_wifi_set_mode(WIFI_MODE_APSTA);
-    vTaskDelay(pdMS_TO_TICKS(100));
-    
+    vTaskDelay(pdMS_TO_TICKS(PROV_POLL_INTERVAL_MS));
+
     esp_err_t err = esp_wifi_scan_start(&scan_config, true);
-    
+
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Scan failed: %s", esp_err_to_name(err));
         free(ap_records);
@@ -248,21 +259,29 @@ static esp_err_t scan_handler(httpd_req_t *req)
 
     esp_wifi_scan_get_ap_records(&ap_num, ap_records);
 
-    char json_buf[4096];
+    char *json_buf = malloc(8192);
+    if (json_buf == NULL) {
+        ESP_LOGE(TAG, "Failed to allocate JSON buffer");
+        free(ap_records);
+        return send_json(req, "{\"networks\":[],\"error\":\"memory\"}");
+    }
+
     int offset = 0;
-    offset = snprintf(json_buf, sizeof(json_buf), "{\"networks\":[");
-    for (int i = 0; i < ap_num && offset < (int)sizeof(json_buf) - 100; i++) {
-        if (i > 0) offset += snprintf(json_buf + offset, sizeof(json_buf) - offset, ",");
-        offset += snprintf(json_buf + offset, sizeof(json_buf) - offset,
+    offset = snprintf(json_buf, 8192, "{\"networks\":[");
+    for (int i = 0; i < ap_num && offset < 8000; i++) {
+        if (i > 0) offset += snprintf(json_buf + offset, 8192 - offset, ",");
+        offset += snprintf(json_buf + offset, 8192 - offset,
                          "{\"ssid\":\"%s\",\"rssi\":%d}",
                          (char *)ap_records[i].ssid, (int)ap_records[i].rssi);
     }
-    offset += snprintf(json_buf + offset, sizeof(json_buf) - offset, "]}");
+    offset += snprintf(json_buf + offset, 8192 - offset, "]}");
 
     esp_wifi_set_mode(WIFI_MODE_AP);
-    
+
     free(ap_records);
-    return send_json(req, json_buf);
+    esp_err_t ret = send_json(req, json_buf);
+    free(json_buf);
+    return ret;
 }
 
 /**
@@ -270,7 +289,7 @@ static esp_err_t scan_handler(httpd_req_t *req)
  *
  * @param req HTTP请求句柄 (POST，JSON body)
  *
- * 解析JSON中的ssid/password，存入上下文，
+ * 使用cJSON解析JSON中的ssid/password，存入上下文，
  * 然后通过prov_handle_config_received()触发连接流程。
  */
 static esp_err_t config_handler(httpd_req_t *req)
@@ -281,52 +300,46 @@ static esp_err_t config_handler(httpd_req_t *req)
     if (ret <= 0) return send_json(req, "{\"success\":false}"), ESP_FAIL;
     buf[ret] = '\0';
 
-    ESP_LOGI(TAG, "config_handler received (%d bytes): %s", ret, buf);
+    ESP_LOGI(TAG, "config_handler received (%d bytes)", ret);
 
-    char ssid[64] = {0};
-    char password[128] = {0};
-    char *ssid_start = strstr(buf, "\"ssid\":\"");
-    char *pass_start = strstr(buf, "\"password\":\"");
-
-    if (ssid_start) {
-        ssid_start += 8;
-        char *end = strchr(ssid_start, '"');
-        if (end) {
-            int l = end - ssid_start;
-            if (l > 31) l = 31;
-            strncpy(ssid, ssid_start, l);
-        }
-    }
-    if (pass_start) {
-        pass_start += 12;
-        char *end = strchr(pass_start, '"');
-        ESP_LOGI(TAG, "Password parse: pass_start=%p, *pass_start='%c', end=%p, *end='%c'",
-                 pass_start, pass_start ? *pass_start : 0, end, end ? *end : 0);
-        if (end) {
-            int l = end - pass_start;
-            if (l > 63) l = 63;
-            strncpy(password, pass_start, l);
-        }
+    cJSON *root = cJSON_Parse(buf);
+    if (!root) {
+        ESP_LOGE(TAG, "JSON parse failed");
+        return send_json(req, "{\"success\":false,\"error\":\"invalid_json\"}"), ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "Parsed - ssid_start=%p, pass_start=%p", ssid_start, pass_start);
-    ESP_LOGI(TAG, "Parsed - ssid=%s, password=%s", ssid, password);
+    cJSON *ssid_item = cJSON_GetObjectItem(root, "ssid");
+    cJSON *pass_item = cJSON_GetObjectItem(root, "password");
 
-    if (strlen(ssid) == 0) return send_json(req, "{\"success\":false,\"error\":\"ssid required\"}"), ESP_FAIL;
+    if (!ssid_item || !cJSON_IsString(ssid_item) || strlen(ssid_item->valuestring) == 0) {
+        ESP_LOGE(TAG, "SSID is required");
+        cJSON_Delete(root);
+        return send_json(req, "{\"success\":false,\"error\":\"ssid required\"}"), ESP_FAIL;
+    }
 
-    strncpy(ctx->ssid, ssid, sizeof(ctx->ssid) - 1);
-    strncpy(ctx->password, password, sizeof(ctx->password) - 1);
+    strncpy(ctx->ssid, ssid_item->valuestring, sizeof(ctx->ssid) - 1);
+    ctx->ssid[sizeof(ctx->ssid) - 1] = '\0';
+
+    if (pass_item && cJSON_IsString(pass_item)) {
+        strncpy(ctx->password, pass_item->valuestring, sizeof(ctx->password) - 1);
+        ctx->password[sizeof(ctx->password) - 1] = '\0';
+    } else {
+        ctx->password[0] = '\0';
+    }
+
+    cJSON_Delete(root);
+
     ctx->config_received = true;
     ctx->has_nvs_config = true;
 
     prov_set_state(ctx, PROV_STATE_CONFIG_RECEIVED);
 
-    ESP_LOGI(TAG, "Config received - SSID: %s, Password: %s*** (len:%d)", 
-             ssid, 
-             password[0] ? "***" : "(empty)", 
-             (int)strlen(password));
+    ESP_LOGI(TAG, "Config received - SSID: %s, Password: **** (len:%d)",
+             ctx->ssid, (int)strlen(ctx->password));
 
-    xTaskCreatePinnedToCore(prov_connect_task, "prov_connect", 8192, ctx, 5, NULL, 0);
+    xTaskCreatePinnedToCore(prov_connect_task, "prov_connect",
+                            PROV_CONNECT_TASK_STACK_SIZE, ctx,
+                            PROV_CONNECT_TASK_PRIORITY, NULL, PROV_CONNECT_TASK_CORE);
 
     return send_json(req, "{\"success\":true}");
 }
@@ -378,7 +391,7 @@ static httpd_handle_t start_web_server(prov_ctx_t *ctx)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = CONFIG_EA_PROV_WEB_PORT;
     config.max_uri_handlers = 8;
-    config.stack_size = 8192;
+    config.stack_size = PROV_WEB_SERVER_STACK_SIZE;
 
     httpd_handle_t server = NULL;
     if (httpd_start(&server, &config) != ESP_OK) {
@@ -404,6 +417,29 @@ static void stop_web_server(httpd_handle_t server)
 }
 
 /**
+ * @brief 确保WiFi仅初始化一次
+ *
+ * @return ESP_OK成功，ESP_FAIL失败
+ *
+ * 使用静态标志确保esp_wifi_init只被调用一次。
+ * 避免多次deinit/init导致的状态不一致。
+ */
+static esp_err_t ensure_wifi_inited(void)
+{
+    if (!s_wifi_inited) {
+        wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+        esp_err_t err = esp_wifi_init(&cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "WiFi init failed: %s", esp_err_to_name(err));
+            return err;
+        }
+        s_wifi_inited = true;
+        ESP_LOGI(TAG, "WiFi initialized");
+    }
+    return ESP_OK;
+}
+
+/**
  * @brief WiFi事件处理器，用于STA连接事件
  *
  * @param arg 用户数据（未使用）
@@ -420,9 +456,9 @@ static void stop_web_server(httpd_handle_t server)
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
     prov_ctx_t *ctx = s_prov_ctx;
-    
-    ESP_LOGI(TAG, "WiFi event: base=%s, id=%d, ctx=%p", event_base, event_id, (void *)ctx);
-    
+
+    ESP_LOGI(TAG, "WiFi event: base=%s, id=%d", event_base, (int)event_id);
+
     if (ctx == NULL) return;
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -462,10 +498,11 @@ static void wifi_retry_delay(int retry_count)
  * @brief 尝试单次WiFi STA连接
  *
  * @param ctx 配网上下文
+ * @param first_init 是否首次初始化
  *
  * @return EA_OK成功, EA_ERR_PROV_WIFI失败
  *
- * 初始化WiFi，注册事件处理器，设置STA配置，
+ * 确保WiFi初始化只执行一次，注册事件处理器，设置STA配置，
  * 等待CONNECTED或DISCONNECTED事件（10秒超时）。
  */
 static ea_err_t wifi_connect_sta(prov_ctx_t *ctx, bool first_init)
@@ -479,25 +516,22 @@ static ea_err_t wifi_connect_sta(prov_ctx_t *ctx, bool first_init)
 
     ensure_event_loop();
 
-    esp_err_t err;
-
     if (first_init) {
-        wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
-        err = esp_wifi_init(&wifi_cfg);
+        esp_err_t err = ensure_wifi_inited();
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "wifi_init failed: %s", esp_err_to_name(err));
             return EA_ERR_GENERIC;
         }
 
         ctx->sta_netif = esp_netif_create_default_wifi_sta();
         if (ctx->sta_netif == NULL) {
             ESP_LOGE(TAG, "esp_netif_create_default_wifi_sta failed");
-            esp_wifi_deinit();
             return EA_ERR_GENERIC;
         }
 
-        esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL);
-        esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL);
+        esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                            &wifi_event_handler, NULL, &s_instance_wifi_event);
+        esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                            &wifi_event_handler, NULL, &s_instance_ip_event);
     }
 
     esp_wifi_set_mode(WIFI_MODE_STA);
@@ -522,7 +556,7 @@ static ea_err_t wifi_connect_sta(prov_ctx_t *ctx, bool first_init)
     };
     esp_wifi_set_country(&country);
 
-    err = esp_wifi_start();
+    esp_err_t err = esp_wifi_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_start failed: %s", esp_err_to_name(err));
         return EA_ERR_GENERIC;
@@ -542,7 +576,7 @@ static ea_err_t wifi_connect_sta(prov_ctx_t *ctx, bool first_init)
         PROV_EVENT_GROUP_BIT_CONNECTED | PROV_EVENT_GROUP_BIT_DISCONNECTED,
         pdFALSE,
         pdFALSE,
-        pdMS_TO_TICKS(10000)
+        pdMS_TO_TICKS(PROV_WIFI_CONNECT_TIMEOUT_MS)
     );
 
     ctx->retry_state = PROV_WIFI_RETRY_STATE_DONE;
@@ -565,14 +599,11 @@ static ea_err_t wifi_connect_sta(prov_ctx_t *ctx, bool first_init)
  *
  * 最多尝试PROV_WIFI_RETRY_MAX（3次）连接，
  * 每次间隔使用指数退避。设置最终状态为SUCCESS或FAILED。
+ * WiFi初始化只在首次时执行，后续重试只进行stop/start。
  */
 static ea_err_t prov_start_sta_connection(prov_ctx_t *ctx)
 {
     if (ctx == NULL) return EA_ERR_INVALID;
-
-    esp_wifi_set_mode(WIFI_MODE_NULL);
-    esp_wifi_stop();
-    esp_wifi_deinit();
 
     ctx->sta_netif = NULL;
 
@@ -581,7 +612,10 @@ static ea_err_t prov_start_sta_connection(prov_ctx_t *ctx)
 
         prov_set_state(ctx, PROV_STATE_CONNECTING);
 
-        wifi_retry_delay(retry);
+        if (retry > 0) {
+            wifi_retry_delay(retry - 1);
+            esp_wifi_stop();
+        }
 
         ea_err_t err = wifi_connect_sta(ctx, retry == 0);
         if (err == EA_OK) {
@@ -590,6 +624,7 @@ static ea_err_t prov_start_sta_connection(prov_ctx_t *ctx)
         }
 
         ESP_LOGW(TAG, "WiFi connection attempt %d failed", retry + 1);
+
         if (retry < PROV_WIFI_RETRY_MAX - 1) {
             esp_wifi_set_mode(WIFI_MODE_NULL);
             esp_wifi_stop();
@@ -607,7 +642,7 @@ static ea_err_t prov_start_sta_connection(prov_ctx_t *ctx)
  *
  * @return EA_OK成功，错误码失败
  *
- * 创建AP netif，初始化WiFi，使用配置的SSID/password/channel启动AP。
+ * 创建AP netif，确保WiFi已初始化，使用配置的SSID/password/channel启动AP。
  */
 static ea_err_t prov_start_ap_mode(prov_ctx_t *ctx)
 {
@@ -621,8 +656,10 @@ static ea_err_t prov_start_ap_mode(prov_ctx_t *ctx)
         return EA_ERR_GENERIC;
     }
 
-    wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    esp_wifi_init(&wifi_cfg);
+    esp_err_t err = ensure_wifi_inited();
+    if (err != ESP_OK) {
+        return EA_ERR_GENERIC;
+    }
 
     wifi_config_t ap_cfg = {
         .ap = {
@@ -658,7 +695,6 @@ static void prov_recover_to_ap(prov_ctx_t *ctx)
     ESP_LOGI(TAG, "Recovering to AP mode");
 
     esp_wifi_stop();
-    esp_wifi_deinit();
 
     if (ctx->sta_netif) {
         esp_netif_dhcpc_stop(ctx->sta_netif);
@@ -666,8 +702,8 @@ static void prov_recover_to_ap(prov_ctx_t *ctx)
         ctx->sta_netif = NULL;
     }
 
-    esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler);
-    esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler);
+    esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, s_instance_wifi_event);
+    esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, s_instance_ip_event);
 
     if (prov_start_ap_mode(ctx) == EA_OK) {
         ctx->http_server = start_web_server(ctx);
@@ -711,8 +747,6 @@ static void prov_connect_task(void *pvParameters)
         esp_netif_destroy(ctx->ap_netif);
         ctx->ap_netif = NULL;
     }
-
-    esp_wifi_deinit();
 
     ESP_LOGI(TAG, "Saving config to NVS...");
     if (prov_nvs_save_wifi_config(ctx->ssid, ctx->password) != EA_OK) {
@@ -866,6 +900,8 @@ ea_err_t prov_start(prov_ctx_t *ctx)
  * @param ctx 配网上下文
  *
  * 停止Web服务器、WiFi，销毁netif，重置状态。
+ * 注意：WiFi保持初始化状态（s_wifi_inited标志不变），
+ * 因为WiFi可能在业务代码中继续使用。
  */
 void prov_stop(prov_ctx_t *ctx)
 {
@@ -877,7 +913,6 @@ void prov_stop(prov_ctx_t *ctx)
     }
 
     esp_wifi_stop();
-    esp_wifi_deinit();
 
     if (ctx->ap_netif) {
         esp_netif_dhcps_stop(ctx->ap_netif);
