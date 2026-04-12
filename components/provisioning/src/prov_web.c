@@ -1054,8 +1054,8 @@ ea_err_t prov_get_wifi_config(prov_ctx_t *ctx, prov_wifi_config_t *config)
     memset(config, 0, sizeof(*config));
 
     if (ctx->config_received) {
-        strncpy(config->ssid, ctx->ssid, sizeof(config->ssid) - 1);
-        strncpy(config->password, ctx->password, sizeof(config->password) - 1);
+        snprintf(config->ssid, sizeof(config->ssid), "%s", ctx->ssid);
+        snprintf(config->password, sizeof(config->password), "%s", ctx->password);
     } else if (ctx->has_nvs_config) {
         return prov_nvs_load_wifi_config(config->ssid, sizeof(config->ssid), config->password, sizeof(config->password));
     }

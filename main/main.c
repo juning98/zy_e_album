@@ -76,8 +76,8 @@ static void display_provisioning_info(void)
         return;
     }
 
-    display_draw_text_5x7(92, 36, "ZYE ALBUM", 2, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
-    display_draw_text_5x7(86, 84, "WIFI SETUP", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(119, 28, "ZYE ALBUM", 3, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(110, 84, "WIFI SETUP", 3, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
 
     display_draw_hline(24, 132, 376, DISPLAY_COLOR_BLACK);
 
@@ -118,7 +118,7 @@ static void display_success_info(void)
         return;
     }
 
-    display_draw_text_5x7(92, 96, "ZYE ALBUM", 2, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(119, 92, "ZYE ALBUM", 3, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
 
     display_draw_hline(24, 176, 376, DISPLAY_COLOR_GREEN);
     display_draw_text_5x7(44, 220, "WIFI CONNECTED", 2, DISPLAY_COLOR_GREEN, DISPLAY_COLOR_WHITE);
