@@ -265,6 +265,22 @@ ea_err_t display_draw_text(uint16_t x, uint16_t y, const char *text,
                            display_color_t fg_color, display_color_t bg_color);
 
 /**
+ * @brief 使用 5x7 字库绘制缩放文本
+ *
+ * @param x 文本左上角 X 坐标
+ * @param y 文本左上角 Y 坐标
+ * @param text 要绘制的文本字符串
+ * @param scale 缩放倍数（>=1）
+ * @param fg_color 前景色
+ * @param bg_color 背景色
+ *
+ * @return 操作结果
+ */
+ea_err_t display_draw_text_5x7(uint16_t x, uint16_t y, const char *text,
+                               uint8_t scale,
+                               display_color_t fg_color, display_color_t bg_color);
+
+/**
  * @brief 绘制水平线
  *
  * @param x1 起点 X 坐标

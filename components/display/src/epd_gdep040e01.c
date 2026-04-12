@@ -107,6 +107,56 @@ static epd_ctx_t s_epd;
 static SemaphoreHandle_t s_spi_mutex;
 
 /**
+ * @brief 根据旋转角度获取源图像像素
+ *
+ * @param frame 帧描述符
+ * @param panel_x 面板X坐标
+ * @param panel_y 面板Y坐标
+ *
+ * @return 源像素颜色，越界时返回白色
+ */
+static uint8_t epd_get_source_pixel(const display_frame_desc_t *frame,
+                                    uint16_t panel_x,
+                                    uint16_t panel_y)
+{
+    uint16_t src_x = 0;
+    uint16_t src_y = 0;
+    bool valid = true;
+
+    switch (frame->rotation) {
+        case DISPLAY_ROTATION_0:
+            src_x = panel_x;
+            src_y = panel_y;
+            break;
+
+        case DISPLAY_ROTATION_90:
+            src_x = panel_y;
+            src_y = (uint16_t)(frame->height - 1U - panel_x);
+            break;
+
+        case DISPLAY_ROTATION_180:
+            src_x = (uint16_t)(frame->width - 1U - panel_x);
+            src_y = (uint16_t)(frame->height - 1U - panel_y);
+            break;
+
+        case DISPLAY_ROTATION_270:
+            src_x = (uint16_t)(frame->width - 1U - panel_y);
+            src_y = panel_x;
+            break;
+
+        default:
+            valid = false;
+            break;
+    }
+
+    if (!valid || src_x >= frame->width || src_y >= frame->height) {
+        return DISPLAY_COLOR_WHITE;
+    }
+
+    return frame->data[(size_t)src_y * frame->width + src_x];
+}
+
+/**
  * @brief 设置 DC 引脚电平
  *
  * @param is_data true=数据模式，false=命令模式
@@ -475,9 +525,25 @@ ea_err_t epd_driver_refresh_frame(const display_frame_desc_t *frame)
     }
 
     ea_err_t ret = EA_OK;
-    const size_t pixel_count = (size_t)CONFIG_EA_DISPLAY_WIDTH * (size_t)CONFIG_EA_DISPLAY_HEIGHT;
+    const uint16_t panel_width = CONFIG_EA_DISPLAY_WIDTH;
+    const uint16_t panel_height = CONFIG_EA_DISPLAY_HEIGHT;
+    const size_t pixel_count = (size_t)panel_width * (size_t)panel_height;
 
     if (frame->length < pixel_count) {
+        return EA_ERR_DISPLAY_PARAM;
+    }
+
+    if (!((frame->rotation == DISPLAY_ROTATION_0 && frame->width == panel_width && frame->height == panel_height) ||
+          (frame->rotation == DISPLAY_ROTATION_180 && frame->width == panel_width && frame->height == panel_height) ||
+          (frame->rotation == DISPLAY_ROTATION_90 && frame->width == panel_height && frame->height == panel_width) ||
+          (frame->rotation == DISPLAY_ROTATION_270 && frame->width == panel_height && frame->height == panel_width))) {
+        ESP_LOGE(EPD_TAG,
+                 "Invalid frame size for rotation=%d, frame=%ux%u panel=%ux%u",
+                 (int)frame->rotation,
+                 frame->width,
+                 frame->height,
+                 panel_width,
+                 panel_height);
         return EA_ERR_DISPLAY_PARAM;
     }
 
@@ -486,15 +552,19 @@ ea_err_t epd_driver_refresh_frame(const display_frame_desc_t *frame)
     }
 
     /**
-     * 线性顺序发送：逻辑帧缓冲按 600x400 逐像素打包。
+     * 线性顺序发送：按面板坐标扫描，依据 rotation 映射源像素。
      */
     epd_write_cmd(EPD_CMD_DTM);
-    for (size_t i = 0; i < pixel_count; i += 2U) {
-        uint8_t c1 = epd_color_map(frame->data[i]) & 0x0FU;
-        uint8_t c2 = epd_color_map(frame->data[i + 1U]) & 0x0FU;
-        epd_write_data((uint8_t)((c1 << 4U) | c2));
+    for (uint16_t y = 0; y < panel_height; y++) {
+        for (uint16_t x = 0; x < panel_width; x += 2U) {
+            uint8_t p1 = epd_get_source_pixel(frame, x, y);
+            uint8_t p2 = epd_get_source_pixel(frame, (uint16_t)(x + 1U), y);
+            uint8_t c1 = epd_color_map(p1) & 0x0FU;
+            uint8_t c2 = epd_color_map(p2) & 0x0FU;
+            epd_write_data((uint8_t)((c1 << 4U) | c2));
+        }
 
-        if ((i & 0x0FFFU) == 0U) {
+        if ((y & 0x0FU) == 0U) {
             vTaskDelay(1);
         }
     }

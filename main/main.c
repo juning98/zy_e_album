@@ -76,25 +76,23 @@ static void display_provisioning_info(void)
         return;
     }
 
-    display_draw_text(160, 56, "Welcome to", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
-    display_draw_text(164, 80, "ZyE Album", DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(92, 36, "ZYE ALBUM", 2, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(86, 84, "WIFI SETUP", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
 
-    display_draw_hline(40, 120, 360, DISPLAY_COLOR_BLACK);
+    display_draw_hline(24, 132, 376, DISPLAY_COLOR_BLACK);
 
-    display_draw_text(72, 152, "Connect to AP and open", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
-    display_draw_text(108, 172, "http://192.168.4.1", DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(24, 156, "SSID:", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(120, 156, CONFIG_EA_PROV_AP_SSID, 2, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
 
-    display_draw_hline(40, 214, 360, DISPLAY_COLOR_BLACK);
+    display_draw_text_5x7(24, 204, "PASS:", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(120, 204, CONFIG_EA_PROV_AP_PASSWORD, 2, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
 
-    display_draw_text(56, 248, "WiFi:", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
-    display_draw_text(112, 248, CONFIG_EA_PROV_AP_SSID, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(24, 252, "WEB:", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(120, 252, "192.168.4.1", 2, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
 
-    display_draw_text(56, 276, "Password:", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
-    display_draw_text(144, 276, CONFIG_EA_PROV_AP_PASSWORD, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
-
-    display_draw_hline(40, 324, 360, DISPLAY_COLOR_BLACK);
-    display_draw_text(80, 350, "Long press BOOT 3s", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
-    display_draw_text(120, 370, "to reconfigure", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_hline(24, 316, 376, DISPLAY_COLOR_BLACK);
+    display_draw_text_5x7(24, 340, "OPEN WEB PAGE", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(24, 388, "LONG PRESS 3S", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
 
     err = display_update(true, 30000);
     if (err != EA_OK) {
@@ -120,11 +118,10 @@ static void display_success_info(void)
         return;
     }
 
-    display_draw_text(160, 80, "Welcome to", DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
-    display_draw_text(164, 104, "ZyE Album", DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(92, 96, "ZYE ALBUM", 2, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
 
-    display_draw_hline(40, 160, 360, DISPLAY_COLOR_GREEN);
-    display_draw_text(108, 192, "WiFi Connected!", DISPLAY_COLOR_GREEN, DISPLAY_COLOR_WHITE);
+    display_draw_hline(24, 176, 376, DISPLAY_COLOR_GREEN);
+    display_draw_text_5x7(44, 220, "WIFI CONNECTED", 2, DISPLAY_COLOR_GREEN, DISPLAY_COLOR_WHITE);
 
     err = display_update(true, 30000);
     if (err != EA_OK) {

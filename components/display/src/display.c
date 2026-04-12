@@ -444,15 +444,26 @@ ea_err_t display_draw_char(uint16_t x, uint16_t y, char ch,
         return EA_ERR_DISPLAY_PARAM;
     }
 
+    /**
+     * 字库格式：8列 * 16行，每列使用2个字节（上8行+下8行）。
+     * glyph[0..7]   对应各列上半区（y:0..7）
+     * glyph[8..15]  对应各列下半区（y:8..15）
+     */
     for (uint8_t col = 0; col < FONT_8X16_WIDTH; col++) {
-        uint8_t bitmap = glyph[col];
+        uint8_t top = glyph[col];
+        uint8_t bottom = glyph[col + FONT_8X16_WIDTH];
 
         for (uint8_t row = 0; row < FONT_8X16_HEIGHT; row++) {
-            uint8_t bit = (bitmap >> row) & 0x01;
+            uint8_t bit;
+            if (row < 8U) {
+                bit = (top >> row) & 0x01U;
+            } else {
+                bit = (bottom >> (row - 8U)) & 0x01U;
+            }
             uint8_t color = bit ? fg_color : bg_color;
 
-            uint16_t px = x + col;
-            uint16_t py = y + row;
+            uint16_t px = (uint16_t)(x + col);
+            uint16_t py = (uint16_t)(y + row);
 
             if (px < CONFIG_EA_DISPLAY_WIDTH && py < CONFIG_EA_DISPLAY_HEIGHT) {
                 s_framebuffer[py * CONFIG_EA_DISPLAY_WIDTH + px] = color;
@@ -476,6 +487,84 @@ ea_err_t display_draw_text(uint16_t x, uint16_t y, const char *text,
                                         text[i], fg_color, bg_color);
         if (err != EA_OK) {
             return err;
+        }
+    }
+
+    return EA_OK;
+}
+
+static uint8_t display_glyph5x7_row(char ch, uint8_t row)
+{
+    switch (ch) {
+        case 'A': { static const uint8_t p[7] = {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}; return p[row]; }
+        case 'B': { static const uint8_t p[7] = {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}; return p[row]; }
+        case 'C': { static const uint8_t p[7] = {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}; return p[row]; }
+        case 'D': { static const uint8_t p[7] = {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}; return p[row]; }
+        case 'E': { static const uint8_t p[7] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}; return p[row]; }
+        case 'F': { static const uint8_t p[7] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}; return p[row]; }
+        case 'G': { static const uint8_t p[7] = {0x0E,0x11,0x10,0x17,0x11,0x11,0x0E}; return p[row]; }
+        case 'I': { static const uint8_t p[7] = {0x1F,0x04,0x04,0x04,0x04,0x04,0x1F}; return p[row]; }
+        case 'L': { static const uint8_t p[7] = {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}; return p[row]; }
+        case 'M': { static const uint8_t p[7] = {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}; return p[row]; }
+        case 'N': { static const uint8_t p[7] = {0x11,0x19,0x15,0x13,0x11,0x11,0x11}; return p[row]; }
+        case 'O': { static const uint8_t p[7] = {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}; return p[row]; }
+        case 'P': { static const uint8_t p[7] = {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}; return p[row]; }
+        case 'R': { static const uint8_t p[7] = {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}; return p[row]; }
+        case 'S': { static const uint8_t p[7] = {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}; return p[row]; }
+        case 'T': { static const uint8_t p[7] = {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}; return p[row]; }
+        case 'U': { static const uint8_t p[7] = {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}; return p[row]; }
+        case 'W': { static const uint8_t p[7] = {0x11,0x11,0x11,0x15,0x15,0x15,0x0A}; return p[row]; }
+        case 'Y': { static const uint8_t p[7] = {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}; return p[row]; }
+        case 'Z': { static const uint8_t p[7] = {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}; return p[row]; }
+        case '0': { static const uint8_t p[7] = {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}; return p[row]; }
+        case '1': { static const uint8_t p[7] = {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}; return p[row]; }
+        case '2': { static const uint8_t p[7] = {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}; return p[row]; }
+        case '3': { static const uint8_t p[7] = {0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E}; return p[row]; }
+        case '4': { static const uint8_t p[7] = {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}; return p[row]; }
+        case '5': { static const uint8_t p[7] = {0x1F,0x10,0x10,0x1E,0x01,0x01,0x1E}; return p[row]; }
+        case '6': { static const uint8_t p[7] = {0x0E,0x10,0x10,0x1E,0x11,0x11,0x0E}; return p[row]; }
+        case '7': { static const uint8_t p[7] = {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}; return p[row]; }
+        case '8': { static const uint8_t p[7] = {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}; return p[row]; }
+        case '9': { static const uint8_t p[7] = {0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E}; return p[row]; }
+        case ':': { static const uint8_t p[7] = {0x00,0x04,0x04,0x00,0x04,0x04,0x00}; return p[row]; }
+        case '.': { static const uint8_t p[7] = {0x00,0x00,0x00,0x00,0x00,0x04,0x04}; return p[row]; }
+        case '/': { static const uint8_t p[7] = {0x01,0x02,0x02,0x04,0x08,0x08,0x10}; return p[row]; }
+        case '-': { static const uint8_t p[7] = {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}; return p[row]; }
+        case '_': { static const uint8_t p[7] = {0x00,0x00,0x00,0x00,0x00,0x00,0x1F}; return p[row]; }
+        case ' ':
+        default:
+            return 0x00;
+    }
+}
+
+ea_err_t display_draw_text_5x7(uint16_t x, uint16_t y, const char *text,
+                               uint8_t scale,
+                               display_color_t fg_color, display_color_t bg_color)
+{
+    if (!s_inited || s_framebuffer == NULL || text == NULL || scale == 0U) {
+        return EA_ERR_DISPLAY_PARAM;
+    }
+
+    for (size_t i = 0; i < strlen(text); i++) {
+        char ch = text[i];
+        uint16_t char_x = (uint16_t)(x + i * (5U * scale + scale));
+        for (uint8_t row = 0; row < 7U; row++) {
+            uint8_t bits = display_glyph5x7_row(ch, row);
+            for (uint8_t col = 0; col < 5U; col++) {
+                uint8_t bit = (bits >> (4U - col)) & 0x01U;
+                uint8_t color = bit ? fg_color : bg_color;
+                uint16_t px = (uint16_t)(char_x + col * scale);
+                uint16_t py = (uint16_t)(y + row * scale);
+                for (uint8_t dy = 0; dy < scale; dy++) {
+                    for (uint8_t dx = 0; dx < scale; dx++) {
+                        uint16_t tx = (uint16_t)(px + dx);
+                        uint16_t ty = (uint16_t)(py + dy);
+                        if (tx < CONFIG_EA_DISPLAY_WIDTH && ty < CONFIG_EA_DISPLAY_HEIGHT) {
+                            s_framebuffer[ty * CONFIG_EA_DISPLAY_WIDTH + tx] = color;
+                        }
+                    }
+                }
+            }
         }
     }
 
