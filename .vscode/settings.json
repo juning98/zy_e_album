@@ -3,7 +3,7 @@
   "idf.openOcdConfigs": [
     "board/esp32s3-builtin.cfg"
   ],
-  "idf.currentSetup": "C:\\Users\\junin\\home\\DevEnv\\esp\\v6.0\\esp-idf",
+  "idf.currentSetup": "C:\\Users\\junin\\home\\DevEnv\\ESP32\\v6.0\\esp-idf",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32s3"
   },

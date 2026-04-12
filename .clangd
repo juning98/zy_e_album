@@ -1,2 +1,18 @@
 CompileFlags:
-    Remove: [-f*, -m*]
+  Add:
+    - "--target=xtensa-esp32s3-elf"
+    - "-std=c99"
+    - "-ftrapv"
+    - "-Wall"
+    - "-Wextra"
+    - "-Wpedantic"
+  Remove:
+    - "-W*"
+  Compiler: xtensa-esp32s3-elf-gcc
+
+Index:
+  Background: Buildable
+
+Diagnostics:
+  Clang: On
+  UnusedIncludes: Strict

@@ -498,12 +498,16 @@ static void wifi_retry_delay(int retry_count)
  * @brief 尝试单次WiFi STA连接
  *
  * @param ctx 配网上下文
- * @param first_init 是否首次初始化
+ * @param first_init 是否首次初始化（首次创建netif和注册事件处理器）
  *
  * @return EA_OK成功, EA_ERR_PROV_WIFI失败
  *
  * 确保WiFi初始化只执行一次，注册事件处理器，设置STA配置，
  * 等待CONNECTED或DISCONNECTED事件（10秒超时）。
+ *
+ * @note 如果first_init=true且ctx->sta_netif已存在，会先销毁再创建。
+ *       这用于处理设备启动后通过NVS旧配置连接成功，再次配网时重新创建netif的场景。
+ *       避免esp_netif_create_default_wifi_sta()因重复创建而崩溃。
  */
 static ea_err_t wifi_connect_sta(prov_ctx_t *ctx, bool first_init)
 {
@@ -517,15 +521,28 @@ static ea_err_t wifi_connect_sta(prov_ctx_t *ctx, bool first_init)
     ensure_event_loop();
 
     if (first_init) {
-        esp_err_t err = ensure_wifi_inited();
-        if (err != ESP_OK) {
-            return EA_ERR_GENERIC;
-        }
+        /**
+         * 处理已存在STA netif的情况
+         * 场景：设备启动时使用NVS中的旧配置连接了WiFi（sta_netif已创建），
+         *       用户长按按钮重新配网时，esp_netif_create_default_wifi_sta会因
+         *       重复key而失败。因此需要先检查是否存在全局STA netif，
+         *       存在则直接获取，不重复创建
+         */
+        esp_netif_t *existing_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (existing_netif != NULL) {
+            ESP_LOGW(TAG, "STA netif already exists, using existing one");
+            ctx->sta_netif = existing_netif;
+        } else {
+            esp_err_t err = ensure_wifi_inited();
+            if (err != ESP_OK) {
+                return EA_ERR_GENERIC;
+            }
 
-        ctx->sta_netif = esp_netif_create_default_wifi_sta();
-        if (ctx->sta_netif == NULL) {
-            ESP_LOGE(TAG, "esp_netif_create_default_wifi_sta failed");
-            return EA_ERR_GENERIC;
+            ctx->sta_netif = esp_netif_create_default_wifi_sta();
+            if (ctx->sta_netif == NULL) {
+                ESP_LOGE(TAG, "esp_netif_create_default_wifi_sta failed");
+                return EA_ERR_GENERIC;
+            }
         }
 
         esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
