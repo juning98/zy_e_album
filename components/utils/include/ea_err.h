@@ -35,6 +35,7 @@ typedef uint32_t ea_err_t;
 #define EA_ERR_NET_TIMEOUT    (EA_ERR_NET_BASE + 3)
 #define EA_ERR_NET_PARSE      (EA_ERR_NET_BASE + 4)
 #define EA_ERR_NET_NO_TASK    (EA_ERR_NET_BASE + 5)
+#define EA_ERR_NET_SERVER     (EA_ERR_NET_BASE + 6)
 
 #define EA_ERR_STORAGE_BASE   ((ea_err_t)0x4000)
 #define EA_ERR_STORAGE_INIT   (EA_ERR_STORAGE_BASE + 1)

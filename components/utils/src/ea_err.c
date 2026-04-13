@@ -1,5 +1,7 @@
 #include "ea_err.h"
 
+#include <stddef.h>
+
 static const char *s_err_strings[] = {
     [0]                    = "OK",
     [1]                    = "GENERIC",
@@ -20,6 +22,7 @@ static const char *s_err_strings[] = {
     [0x3003]               = "NET_TIMEOUT",
     [0x3004]               = "NET_PARSE",
     [0x3005]               = "NET_NO_TASK",
+    [0x3006]               = "NET_SERVER",
     [0x4001]               = "STORAGE_INIT",
     [0x4002]               = "STORAGE_READ",
     [0x4003]               = "STORAGE_WRITE",

@@ -14,6 +14,7 @@
 #include "ea_log.h"
 #include "prov.h"
 #include "display.h"
+#include "device_client.h"
 
 static const char *TAG = "main";
 
@@ -35,8 +36,20 @@ static const char *TAG = "main";
 #define BUTTON_SHORT_PRESS_TIME_MS 50   /**< 短按消抖时间（毫秒），防止抖动误触 */
 #define BUTTON_POLL_INTERVAL_MS 50     /**< 按钮轮询间隔（毫秒） */
 
+#ifndef CONFIG_EA_REGISTER_RETRY_MS
+#define CONFIG_EA_REGISTER_RETRY_MS 5000
+#endif
+
+#ifndef CONFIG_EA_HEARTBEAT_INTERVAL_MS
+#define CONFIG_EA_HEARTBEAT_INTERVAL_MS 3000
+#endif
+
+#define DEVICE_EINK_REFRESH_INTERVAL_MS 20000
+
 static void album_app_task(void *pvParameters);
 static void button_task(void *pvParameters);
+
+static void device_register_task(void *pvParameters);
 
 /**
  * @brief 按钮事件类型
@@ -52,6 +65,11 @@ typedef enum {
  * @brief 全局按钮事件标志
  */
 static volatile button_event_t s_button_event = BUTTON_EVENT_NONE;
+
+/**
+ * @brief 注册任务运行标志，避免重复创建
+ */
+static bool s_device_register_task_started = false;
 
 /**
  * @brief 显示配网信息
@@ -132,6 +150,209 @@ static void display_success_info(void)
 }
 
 /**
+ * @brief 显示设备验证码信息
+ *
+ * @param verify_code 6位验证码字符串
+ */
+static void display_verify_code_info(const char *verify_code)
+{
+    if (display_init(NULL, NULL) != EA_OK) {
+        ESP_LOGE(TAG, "Display init failed");
+        return;
+    }
+
+    ea_err_t err = display_fill_screen(DISPLAY_COLOR_WHITE, true);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "display_fill_screen failed: %d", err);
+        return;
+    }
+
+    display_draw_text_5x7(74, 44, "DEVICE NOT PAIRED", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_hline(24, 108, 376, DISPLAY_COLOR_BLACK);
+    display_draw_text_5x7(30, 144, "VERIFY CODE", 3, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+
+    if (verify_code != NULL && verify_code[0] != '\0') {
+        display_draw_text_5x7(110, 224, verify_code, 4, DISPLAY_COLOR_RED, DISPLAY_COLOR_WHITE);
+    } else {
+        display_draw_text_5x7(86, 224, "------", 4, DISPLAY_COLOR_RED, DISPLAY_COLOR_WHITE);
+    }
+
+    display_draw_hline(24, 334, 376, DISPLAY_COLOR_BLACK);
+    display_draw_text_5x7(24, 364, "OPEN APP TO BIND", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+
+    err = display_update(true, 30000);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "display_update failed: %d", err);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Verify code displayed: %s", (verify_code != NULL) ? verify_code : "<null>");
+}
+
+/**
+ * @brief 显示SN不一致错误提示
+ */
+static void display_sn_mismatch_info(void)
+{
+    if (display_init(NULL, NULL) != EA_OK) {
+        ESP_LOGE(TAG, "Display init failed");
+        return;
+    }
+
+    ea_err_t err = display_fill_screen(DISPLAY_COLOR_WHITE, true);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "display_fill_screen failed: %d", err);
+        return;
+    }
+
+    display_draw_text_5x7(50, 84, "DEVICE ID MISMATCH", 2, DISPLAY_COLOR_RED, DISPLAY_COLOR_WHITE);
+    display_draw_hline(24, 142, 376, DISPLAY_COLOR_BLACK);
+    display_draw_text_5x7(32, 178, "SN NOT MATCH SERVER", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(58, 220, "CHECK DEVICE SN", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+
+    err = display_update(true, 30000);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "display_update failed: %d", err);
+        return;
+    }
+}
+
+/**
+ * @brief 设备注册与心跳任务
+ *
+ * @param pvParameters 任务参数（未使用）
+ */
+static void device_register_task(void *pvParameters)
+{
+    (void)pvParameters;
+
+    device_client_info_t info;
+    char stored_device_code[32] = {0};
+    char last_verify_code[7] = {0};
+
+    ESP_LOGI(TAG, "Device registration task started");
+
+    if (device_client_load_device_code(stored_device_code, sizeof(stored_device_code)) == EA_OK) {
+        ESP_LOGI(TAG, "Device code found in NVS: %s", stored_device_code);
+        display_success_info();
+        s_device_register_task_started = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    /*
+     * 流程约定：
+     * 1) 先发心跳判断是否已注册
+     * 2) 未注册则发注册，获取并展示验证码
+     * 3) 之后每20秒心跳一次，未注册时若验证码为空或变化则刷新屏幕
+     */
+    ea_err_t err = device_client_heartbeat(&info);
+    if (err == EA_OK && info.registered) {
+        ESP_LOGI(TAG, "Device already registered by heartbeat, deviceCode=%s", info.device_code);
+        if (info.device_code[0] != '\0') {
+            (void)device_client_save_device_code(info.device_code);
+        }
+        display_success_info();
+        s_device_register_task_started = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    if (err == EA_OK && !info.registered) {
+        err = device_client_register(&info);
+        if (err == EA_OK) {
+            if (info.registered) {
+                ESP_LOGI(TAG, "Device registered during register call, deviceCode=%s", info.device_code);
+                if (info.device_code[0] != '\0') {
+                    (void)device_client_save_device_code(info.device_code);
+                }
+                display_success_info();
+                s_device_register_task_started = false;
+                vTaskDelete(NULL);
+                return;
+            }
+
+            display_verify_code_info(info.verify_code);
+            snprintf(last_verify_code, sizeof(last_verify_code), "%s", info.verify_code);
+            ESP_LOGI(TAG, "Verify code displayed: %s", info.verify_code);
+        } else {
+            ESP_LOGW(TAG, "Register request failed: %d", err);
+            if (err == EA_ERR_NET_SERVER) {
+                display_sn_mismatch_info();
+                s_device_register_task_started = false;
+                vTaskDelete(NULL);
+                return;
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "Heartbeat request failed: %d", err);
+        /* TODO: 连接超时等网络异常仅日志，后续优化重试退避策略 */
+    }
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
+
+        err = device_client_heartbeat(&info);
+        if (err != EA_OK) {
+            ESP_LOGW(TAG, "Heartbeat request failed: %d", err);
+            if (err == EA_ERR_NET_SERVER) {
+                display_sn_mismatch_info();
+                s_device_register_task_started = false;
+                vTaskDelete(NULL);
+                return;
+            }
+            continue;
+        }
+
+        if (info.registered) {
+            ESP_LOGI(TAG, "Device paired by user, deviceCode=%s", info.device_code);
+            if (info.device_code[0] != '\0') {
+                (void)device_client_save_device_code(info.device_code);
+            }
+            display_success_info();
+            s_device_register_task_started = false;
+            vTaskDelete(NULL);
+            return;
+        }
+
+        if (info.verify_code[0] == '\0') {
+            ESP_LOGI(TAG, "Heartbeat returned empty verifyCode, requesting register");
+            err = device_client_register(&info);
+            if (err == EA_OK) {
+                if (info.registered) {
+                    ESP_LOGI(TAG, "Device paired during register fallback, deviceCode=%s", info.device_code);
+                    if (info.device_code[0] != '\0') {
+                        (void)device_client_save_device_code(info.device_code);
+                    }
+                    display_success_info();
+                    s_device_register_task_started = false;
+                    vTaskDelete(NULL);
+                    return;
+                }
+
+                display_verify_code_info(info.verify_code);
+                snprintf(last_verify_code, sizeof(last_verify_code), "%s", info.verify_code);
+                ESP_LOGI(TAG, "Verify code refreshed by register fallback: %s", info.verify_code);
+            } else {
+                ESP_LOGW(TAG, "Register fallback failed: %d", err);
+                if (err == EA_ERR_NET_SERVER) {
+                    display_sn_mismatch_info();
+                    s_device_register_task_started = false;
+                    vTaskDelete(NULL);
+                    return;
+                }
+            }
+        } else if (strcmp(info.verify_code, last_verify_code) != 0) {
+            display_verify_code_info(info.verify_code);
+            snprintf(last_verify_code, sizeof(last_verify_code), "%s", info.verify_code);
+            ESP_LOGI(TAG, "Verify code refreshed by heartbeat: %s", info.verify_code);
+        } else {
+            ESP_LOGI(TAG, "Heartbeat unregistered, verify code unchanged");
+        }
+    }
+}
+
+/**
  * @brief 配网状态变化回调
  *
  * @param state 新配网状态
@@ -148,13 +369,26 @@ static void prov_state_cb(prov_state_t state, void *user_data)
 
     if (state == PROV_STATE_SUCCESS) {
         ESP_LOGI(TAG, "WiFi connected successfully!");
-        display_success_info();
+        if (!s_device_register_task_started) {
+            s_device_register_task_started = true;
+            xTaskCreatePinnedToCore(
+                device_register_task,
+                "device_reg",
+                8192,
+                NULL,
+                4,
+                NULL,
+                1
+            );
+        }
     } else if (state == PROV_STATE_FAILED) {
         ESP_LOGW(TAG, "WiFi connection failed, waiting for reconfiguration...");
+        s_device_register_task_started = false;
         display_provisioning_info();
     } else if (state == PROV_STATE_CONFIG_RECEIVED) {
         ESP_LOGI(TAG, "WiFi config received, connecting...");
     } else if (state == PROV_STATE_WAITING) {
+        s_device_register_task_started = false;
         display_provisioning_info();
     }
 }

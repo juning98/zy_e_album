@@ -1,0 +1,395 @@
+/**
+ * @file device_client.c
+ * @brief 设备注册与心跳客户端实现
+ */
+
+#include "device_client.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+
+#include "cJSON.h"
+#include "esp_http_client.h"
+#include "esp_mac.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+
+#include "ea_log.h"
+
+#define TAG "device_client"
+
+#define API_REGISTER_PATH "/v1/album/devices/client/register"
+#define API_HEARTBEAT_PATH "/v1/album/devices/client/heartbeat"
+
+#ifndef CONFIG_EA_API_BASE_URL
+#define CONFIG_EA_API_BASE_URL "http://10.7.1.171:8080"
+#endif
+
+#ifndef CONFIG_EA_DEVICE_MODEL
+#define CONFIG_EA_DEVICE_MODEL "ESP32-S3"
+#endif
+
+#ifndef CONFIG_EA_FIRMWARE_VERSION
+#define CONFIG_EA_FIRMWARE_VERSION "v1.0.0"
+#endif
+
+#define DEVICE_NVS_NAMESPACE "device"
+#define DEVICE_NVS_KEY_CODE "device_code"
+
+/**
+ * @brief HTTP响应收集上下文
+ */
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t used;
+} device_http_resp_ctx_t;
+
+/**
+ * @brief HTTP事件回调，用于收集响应体
+ */
+static esp_err_t device_client_http_event_handler(esp_http_client_event_t *evt)
+{
+    if (evt == NULL || evt->user_data == NULL) {
+        return ESP_OK;
+    }
+
+    device_http_resp_ctx_t *ctx = (device_http_resp_ctx_t *)evt->user_data;
+    if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data != NULL && evt->data_len > 0) {
+        size_t remain = (ctx->len > ctx->used) ? (ctx->len - ctx->used - 1U) : 0U;
+        size_t copy_len = (evt->data_len < (int)remain) ? (size_t)evt->data_len : remain;
+        if (copy_len > 0U) {
+            memcpy(ctx->buf + ctx->used, evt->data, copy_len);
+            ctx->used += copy_len;
+            ctx->buf[ctx->used] = '\0';
+        }
+    }
+
+    return ESP_OK;
+}
+
+static void device_client_build_identity(char *mac, size_t mac_len,
+                                         char *sn, size_t sn_len,
+                                         char *ip, size_t ip_len)
+{
+    uint8_t sta_mac[6] = {0};
+    if (esp_read_mac(sta_mac, ESP_MAC_WIFI_STA) == ESP_OK) {
+        snprintf(mac, mac_len, "%02X:%02X:%02X:%02X:%02X:%02X",
+                 sta_mac[0], sta_mac[1], sta_mac[2], sta_mac[3], sta_mac[4], sta_mac[5]);
+        snprintf(sn, sn_len, "ESP32-%02X%02X%02X%02X", sta_mac[2], sta_mac[3], sta_mac[4], sta_mac[5]);
+    } else {
+        snprintf(mac, mac_len, "00:00:00:00:00:00");
+        snprintf(sn, sn_len, "ESP32-00000000");
+    }
+
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (sta != NULL) {
+        esp_netif_ip_info_t ip_info;
+        if (esp_netif_get_ip_info(sta, &ip_info) == ESP_OK) {
+            snprintf(ip, ip_len, IPSTR, IP2STR(&ip_info.ip));
+            return;
+        }
+    }
+
+    snprintf(ip, ip_len, "0.0.0.0");
+}
+
+static bool device_client_is_wifi_connected(void)
+{
+    wifi_ap_record_t ap_info;
+    return esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK;
+}
+
+static ea_err_t device_client_http_post(const char *path,
+                                        const char *payload,
+                                        char *response,
+                                        size_t response_len)
+{
+    char url[192];
+    snprintf(url, sizeof(url), "%s%s", CONFIG_EA_API_BASE_URL, path);
+
+    device_http_resp_ctx_t resp_ctx = {
+        .buf = response,
+        .len = response_len,
+        .used = 0U,
+    };
+
+    if (response_len > 0U) {
+        response[0] = '\0';
+    }
+
+    EA_LOGI(TAG, "HTTP POST url=%s", url);
+    EA_LOGI(TAG, "HTTP payload=%s", payload);
+
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = HTTP_METHOD_POST,
+        .timeout_ms = 5000,
+        .event_handler = device_client_http_event_handler,
+        .user_data = &resp_ctx,
+    };
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == NULL) {
+        return EA_ERR_NO_MEM;
+    }
+
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_header(client, "Accept", "application/json");
+    esp_http_client_set_header(client, "Accept-Encoding", "identity");
+    esp_http_client_set_header(client, "Connection", "close");
+    esp_http_client_set_post_field(client, payload, (int)strlen(payload));
+
+    esp_err_t err = esp_http_client_perform(client);
+    if (err != ESP_OK) {
+        EA_LOGE(TAG, "HTTP perform failed: %s, url=%s", esp_err_to_name(err), url);
+        esp_http_client_cleanup(client);
+        return EA_ERR_NET_CONNECT;
+    }
+
+    int status_code = esp_http_client_get_status_code(client);
+    int content_length = esp_http_client_get_content_length(client);
+
+    if (resp_ctx.used == 0U && response_len > 1U) {
+        int read_len = esp_http_client_read_response(client, response, (int)response_len - 1);
+        if (read_len > 0) {
+            resp_ctx.used = (size_t)read_len;
+            response[resp_ctx.used] = '\0';
+        }
+    }
+
+    EA_LOGI(TAG, "HTTP status=%d content_length=%d body_len=%u", status_code, content_length, (unsigned)resp_ctx.used);
+    EA_LOGI(TAG, "HTTP body=%s", response);
+
+    esp_http_client_cleanup(client);
+
+    if (status_code != 200) {
+        EA_LOGE(TAG, "HTTP status=%d url=%s body=%s", status_code, url, response);
+        return EA_ERR_NET_CONNECT;
+    }
+
+    return EA_OK;
+}
+
+static ea_err_t device_client_parse_info(const char *json, device_client_info_t *out_info)
+{
+    if (json == NULL) {
+        EA_LOGE(TAG, "JSON parse failed, body=<null>");
+        return EA_ERR_NET_PARSE;
+    }
+
+    while (*json != '\0' && isspace((unsigned char)*json)) {
+        json++;
+    }
+
+    if (*json == '\0') {
+        EA_LOGE(TAG, "JSON parse failed, body is empty");
+        return EA_ERR_NET_PARSE;
+    }
+
+    cJSON *root = cJSON_Parse(json);
+    if (root == NULL) {
+        EA_LOGE(TAG, "JSON parse failed, body=%s", json);
+        return EA_ERR_NET_PARSE;
+    }
+
+    cJSON *code = cJSON_GetObjectItem(root, "code");
+    cJSON *msg = cJSON_GetObjectItem(root, "msg");
+
+    if (!cJSON_IsNumber(code)) {
+        EA_LOGE(TAG, "Unexpected response format, body=%s", json);
+        cJSON_Delete(root);
+        return EA_ERR_NET_PARSE;
+    }
+
+    if (code->valueint != 200) {
+        const char *server_msg = (cJSON_IsString(msg) && msg->valuestring != NULL) ? msg->valuestring : "unknown";
+        EA_LOGE(TAG, "Server error code=%d msg=%s", code->valueint, server_msg);
+        cJSON_Delete(root);
+        return EA_ERR_NET_SERVER;
+    }
+
+    cJSON *data = cJSON_GetObjectItem(root, "data");
+    if (!cJSON_IsObject(data)) {
+        EA_LOGE(TAG, "Unexpected response format, body=%s", json);
+        cJSON_Delete(root);
+        return EA_ERR_NET_PARSE;
+    }
+
+    memset(out_info, 0, sizeof(*out_info));
+
+    cJSON *registered = cJSON_GetObjectItem(data, "registered");
+    if (cJSON_IsBool(registered)) {
+        out_info->registered = cJSON_IsTrue(registered);
+    }
+
+    cJSON *verify_code = cJSON_GetObjectItem(data, "verifyCode");
+    if (cJSON_IsString(verify_code) && verify_code->valuestring != NULL) {
+        snprintf(out_info->verify_code, sizeof(out_info->verify_code), "%s", verify_code->valuestring);
+    }
+
+    cJSON *device_code = cJSON_GetObjectItem(data, "deviceCode");
+    if (cJSON_IsString(device_code) && device_code->valuestring != NULL) {
+        snprintf(out_info->device_code, sizeof(out_info->device_code), "%s", device_code->valuestring);
+    }
+
+    cJSON *device_name = cJSON_GetObjectItem(data, "deviceName");
+    if (cJSON_IsString(device_name) && device_name->valuestring != NULL) {
+        snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", device_name->valuestring);
+    }
+
+    cJSON *status = cJSON_GetObjectItem(data, "status");
+    if (cJSON_IsString(status) && status->valuestring != NULL) {
+        snprintf(out_info->status, sizeof(out_info->status), "%s", status->valuestring);
+    }
+
+    cJSON *code_expire_sec = cJSON_GetObjectItem(data, "codeExpireSec");
+    if (cJSON_IsNumber(code_expire_sec)) {
+        out_info->code_expire_sec = code_expire_sec->valueint;
+    }
+
+    cJSON *code_version = cJSON_GetObjectItem(data, "codeVersion");
+    if (cJSON_IsString(code_version) && code_version->valuestring != NULL) {
+        snprintf(out_info->code_version, sizeof(out_info->code_version), "%s", code_version->valuestring);
+    }
+
+    cJSON *device = cJSON_GetObjectItem(data, "device");
+    if (cJSON_IsObject(device)) {
+        cJSON *dn = cJSON_GetObjectItem(device, "deviceName");
+        cJSON *dc = cJSON_GetObjectItem(device, "deviceCode");
+        cJSON *st = cJSON_GetObjectItem(device, "status");
+        if (cJSON_IsString(dn) && dn->valuestring != NULL) {
+            snprintf(out_info->device_name, sizeof(out_info->device_name), "%s", dn->valuestring);
+        }
+        if (cJSON_IsString(dc) && dc->valuestring != NULL) {
+            snprintf(out_info->device_code, sizeof(out_info->device_code), "%s", dc->valuestring);
+        }
+        if (cJSON_IsString(st) && st->valuestring != NULL) {
+            snprintf(out_info->status, sizeof(out_info->status), "%s", st->valuestring);
+        }
+    }
+
+    cJSON_Delete(root);
+    return EA_OK;
+}
+
+ea_err_t device_client_register(device_client_info_t *out_info)
+{
+    if (out_info == NULL) {
+        return EA_ERR_INVALID;
+    }
+
+    if (!device_client_is_wifi_connected()) {
+        EA_LOGW(TAG, "WiFi not connected, skip register request");
+        return EA_ERR_NET_LINK_DOWN;
+    }
+
+    char mac[18];
+    char sn[20];
+    char ip[16];
+    char payload[256];
+    char response[512];
+
+    device_client_build_identity(mac, sizeof(mac), sn, sizeof(sn), ip, sizeof(ip));
+
+    snprintf(payload, sizeof(payload),
+             "{\"mac\":\"%s\",\"sn\":\"%s\",\"model\":\"%s\",\"firmware\":\"%s\",\"ip\":\"%s\"}",
+             mac, sn, CONFIG_EA_DEVICE_MODEL, CONFIG_EA_FIRMWARE_VERSION, ip);
+
+    ea_err_t err = device_client_http_post(API_REGISTER_PATH, payload, response, sizeof(response));
+    if (err != EA_OK) {
+        return err;
+    }
+
+    err = device_client_parse_info(response, out_info);
+    if (err == EA_OK) {
+        EA_LOGI(TAG, "register result: registered=%d verifyCode=%s deviceCode=%s",
+                out_info->registered,
+                out_info->verify_code,
+                out_info->device_code);
+    }
+    return err;
+}
+
+ea_err_t device_client_heartbeat(device_client_info_t *out_info)
+{
+    if (out_info == NULL) {
+        return EA_ERR_INVALID;
+    }
+
+    if (!device_client_is_wifi_connected()) {
+        EA_LOGW(TAG, "WiFi not connected, skip heartbeat request");
+        return EA_ERR_NET_LINK_DOWN;
+    }
+
+    char mac[18];
+    char sn[20];
+    char ip[16];
+    char payload[128];
+    char response[512];
+
+    device_client_build_identity(mac, sizeof(mac), sn, sizeof(sn), ip, sizeof(ip));
+    snprintf(payload, sizeof(payload), "{\"mac\":\"%s\",\"sn\":\"%s\",\"ip\":\"%s\"}", mac, sn, ip);
+
+    ea_err_t err = device_client_http_post(API_HEARTBEAT_PATH, payload, response, sizeof(response));
+    if (err != EA_OK) {
+        return err;
+    }
+
+    err = device_client_parse_info(response, out_info);
+    if (err == EA_OK) {
+        EA_LOGI(TAG, "heartbeat result: registered=%d deviceCode=%s status=%s",
+                out_info->registered,
+                out_info->device_code,
+                out_info->status);
+    }
+    return err;
+}
+
+ea_err_t device_client_save_device_code(const char *device_code)
+{
+    if (device_code == NULL || device_code[0] == '\0') {
+        return EA_ERR_INVALID;
+    }
+
+    nvs_handle_t nvs = 0;
+    esp_err_t err = nvs_open(DEVICE_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        return EA_ERR_STORAGE_WRITE;
+    }
+
+    err = nvs_set_str(nvs, DEVICE_NVS_KEY_CODE, device_code);
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+
+    nvs_close(nvs);
+    return (err == ESP_OK) ? EA_OK : EA_ERR_STORAGE_WRITE;
+}
+
+ea_err_t device_client_load_device_code(char *out_device_code, size_t out_len)
+{
+    if (out_device_code == NULL || out_len == 0U) {
+        return EA_ERR_INVALID;
+    }
+
+    out_device_code[0] = '\0';
+
+    nvs_handle_t nvs = 0;
+    esp_err_t err = nvs_open(DEVICE_NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (err != ESP_OK) {
+        return EA_ERR_NOT_FOUND;
+    }
+
+    size_t len = out_len;
+    err = nvs_get_str(nvs, DEVICE_NVS_KEY_CODE, out_device_code, &len);
+    nvs_close(nvs);
+
+    if (err == ESP_OK) {
+        return EA_OK;
+    }
+    return (err == ESP_ERR_NVS_NOT_FOUND) ? EA_ERR_NOT_FOUND : EA_ERR_STORAGE_READ;
+}
