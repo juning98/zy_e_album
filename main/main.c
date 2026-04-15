@@ -222,6 +222,43 @@ static void display_sn_mismatch_info(void)
 }
 
 /**
+ * @brief 将服务端调色板字节转换为设备端display_color_t
+ *
+ * 服务端调色板：BLACK=0x00, WHITE=0xFF, YELLOW=0xFC,
+ *               RED=0xE0, BLUE=0x03, GREEN=0x1C
+ * 设备端调色板：BLACK=0x00, WHITE=0x11, YELLOW=0x22,
+ *               RED=0x33, BLUE=0x55, GREEN=0x66
+ */
+static display_color_t stream_to_display_color(uint8_t pixel)
+{
+    switch (pixel) {
+        case 0x00: return DISPLAY_COLOR_BLACK;
+        case 0xFF: return DISPLAY_COLOR_WHITE;
+        case 0xFC: return DISPLAY_COLOR_YELLOW;
+        case 0xE0: return DISPLAY_COLOR_RED;
+        case 0x03: return DISPLAY_COLOR_BLUE;
+        case 0x1C: return DISPLAY_COLOR_GREEN;
+        default:   return DISPLAY_COLOR_WHITE;
+    }
+}
+
+/**
+ * @brief 将服务端像素流转换为设备端帧缓冲格式
+ *
+ * @param frame_buf 帧缓冲区
+ * @param stream_data 服务端原始像素流
+ * @param pixel_count 像素总数
+ */
+static void convert_stream_to_framebuffer(uint8_t *frame_buf,
+                                         const uint8_t *stream_data,
+                                         size_t pixel_count)
+{
+    for (size_t i = 0; i < pixel_count; i++) {
+        frame_buf[i] = (uint8_t)stream_to_display_color(stream_data[i]);
+    }
+}
+
+/**
  * @brief 处理显示任务：下载分块数据并刷新屏幕
  *
  * @param task 显示任务信息
@@ -312,6 +349,9 @@ static void device_client_process_display_task(const display_task_info_t *task)
                  (unsigned)detail.blocks[i].offset, (unsigned)block_len,
                  (unsigned)total_downloaded);
     }
+
+    /* 服务端字节流转为设备端帧缓冲格式 */
+    convert_stream_to_framebuffer(frame_buf, frame_buf, total_downloaded);
 
     display_rotation_t rotation = DISPLAY_ROTATION_0;
     if (task->width > task->height) {
