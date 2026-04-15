@@ -371,3 +371,29 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 - [ ] ACK 上报接口定义
 - [ ] 局部提示文字内容规范
 - [x] 图片方向策略：由服务端下发 `rotation`，驱动层执行旋转
+
+### 5.4.2 显示任务流程（新增）
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/v1/album/devices/client/heartbeat` | POST | 心跳（含 displayTask） |
+| `/v1/album/devices/client/display/{displayCode}/info` | GET | 获取分块列表 |
+| `/v1/album/devices/client/display/{displayCode}/block/{index}` | GET | 下载分块数据 |
+| `/v1/album/devices/client/display/{displayCode}/complete` | POST | 确认任务完成 |
+
+**设备端流程：**
+1. 心跳返回 `displayTask != null` 时触发下载
+2. 调用 `/display/{code}/info` 获取分块列表
+3. 遍历 blocks 逐块下载并 CRC32 校验
+4. 全部完成后刷新墨水屏
+5. 调用 `/display/{code}/complete` 确认
+
+**横竖显示策略（第一阶段）：**
+- `width > height`：横图，驱动层旋转 90° 显示
+- `height >= width`：竖图，直接显示
+- 后续阶段：服务端下发 `rotation` 字段，驱动层按指定角度旋转
+
+**心跳已配对设备流程：**
+- NVS 有 deviceCode：静默进入心跳轮询，不刷 Success 页
+- 心跳检测到 displayTask：下载并显示
+- 心跳无 displayTask：仅日志，等待下次轮询

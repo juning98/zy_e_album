@@ -18,6 +18,30 @@ extern "C" {
 /**
  * @brief 设备注册状态信息
  */
+/**
+ * @brief 显示任务分块信息
+ */
+typedef struct {
+    int block_index;            /**< 块索引 */
+    int offset;                 /**< 数据偏移量（字节） */
+    int length;                 /**< 块长度（字节） */
+    uint32_t crc32;            /**< CRC32校验值 */
+} display_block_info_t;
+
+/**
+ * @brief 显示任务信息
+ */
+typedef struct {
+    char display_code[32];     /**< 显示任务编码 */
+    char attachment_code[32];   /**< 附件编码 */
+    int width;                 /**< 图片宽度（像素） */
+    int height;                /**< 图片高度（像素） */
+    int block_size;            /**< 分块大小（字节） */
+    int block_count;           /**< 总分块数 */
+    int total_size;             /**< 设备流总字节数 */
+    display_block_info_t blocks[64]; /**< 分块列表（最多64块） */
+} display_task_info_t;
+
 typedef struct {
     bool registered;           /**< 是否已注册 */
     char verify_code[7];       /**< 6位验证码 */
@@ -26,6 +50,8 @@ typedef struct {
     char status[16];           /**< 设备状态 */
     int code_expire_sec;       /**< 验证码剩余有效期（秒） */
     char code_version[32];     /**< 验证码版本号 */
+    bool has_display_task;     /**< 是否有待执行的显示任务 */
+    display_task_info_t display_task; /**< 显示任务信息 */
 } device_client_info_t;
 
 /**
@@ -64,6 +90,43 @@ ea_err_t device_client_save_device_code(const char *device_code);
  * @return EA_OK 成功
  */
 ea_err_t device_client_load_device_code(char *out_device_code, size_t out_len);
+
+/**
+ * @brief 获取显示任务详情（分块列表）
+ *
+ * @param display_code 显示任务编码
+ * @param out_task 输出任务详情
+ *
+ * @return EA_OK 成功
+ */
+ea_err_t device_client_fetch_display_info(const char *display_code,
+                                          display_task_info_t *out_task);
+
+/**
+ * @brief 下载指定分块数据
+ *
+ * @param display_code 显示任务编码
+ * @param block_index 分块索引（从0开始）
+ * @param out_buf 输出缓冲区
+ * @param buf_size 缓冲区大小
+ * @param out_len 实际读取长度
+ *
+ * @return EA_OK 成功
+ */
+ea_err_t device_client_download_block(const char *display_code,
+                                      int block_index,
+                                      uint8_t *out_buf,
+                                      size_t buf_size,
+                                      size_t *out_len);
+
+/**
+ * @brief 确认显示任务完成
+ *
+ * @param display_code 显示任务编码
+ *
+ * @return EA_OK 成功
+ */
+ea_err_t device_client_complete_display(const char *display_code);
 
 #ifdef __cplusplus
 }

@@ -15,6 +15,8 @@
 #include "prov.h"
 #include "display.h"
 #include "device_client.h"
+#include "ea_crc32.h"
+#include "esp_heap_caps.h"
 
 static const char *TAG = "main";
 
@@ -45,6 +47,8 @@ static const char *TAG = "main";
 #endif
 
 #define DEVICE_EINK_REFRESH_INTERVAL_MS 20000
+
+#define DISPLAY_TASK_MAX_RETRIES 3
 
 static void album_app_task(void *pvParameters);
 static void button_task(void *pvParameters);
@@ -218,81 +222,168 @@ static void display_sn_mismatch_info(void)
 }
 
 /**
- * @brief 设备注册与心跳任务
+ * @brief 处理显示任务：下载分块数据并刷新屏幕
  *
- * @param pvParameters 任务参数（未使用）
+ * @param task 显示任务信息
+ *
+ * 流程：获取详情 -> 逐块下载+CRC校验 -> 写入帧缓冲 -> 刷新屏幕 -> 确认完成
+ */
+static void device_client_process_display_task(const display_task_info_t *task)
+{
+    if (task == NULL || task->display_code[0] == '\0') {
+        return;
+    }
+
+    const uint16_t panel_width = CONFIG_EA_DISPLAY_WIDTH;
+    const uint16_t panel_height = CONFIG_EA_DISPLAY_HEIGHT;
+    const size_t framebuffer_size = (size_t)panel_width * panel_height;
+
+    ESP_LOGI(TAG, "Processing display task: code=%s %dx%d blocks=%d total=%d",
+             task->display_code, task->width, task->height,
+             task->block_count, task->total_size);
+
+    if (task->total_size > framebuffer_size || task->total_size == 0) {
+        ESP_LOGE(TAG, "Invalid total_size=%d (panel=%u)", task->total_size, (unsigned)framebuffer_size);
+        return;
+    }
+
+    display_task_info_t detail;
+    ea_err_t err = device_client_fetch_display_info(task->display_code, &detail);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "Fetch display info failed: %d", err);
+        return;
+    }
+
+    uint8_t *frame_buf = display_get_framebuffer();
+    if (frame_buf == NULL) {
+        ESP_LOGE(TAG, "Frame buffer not available");
+        return;
+    }
+
+    memset(frame_buf, DISPLAY_COLOR_WHITE, framebuffer_size);
+
+    size_t total_downloaded = 0;
+
+    for (int i = 0; i < detail.block_count; i++) {
+        size_t block_len = 0;
+        int retry_count = 0;
+        bool block_ok = false;
+
+        size_t max_copy = framebuffer_size - (size_t)detail.blocks[i].offset;
+        size_t expected_len = (size_t)detail.blocks[i].length;
+
+        if (expected_len > max_copy) {
+            ESP_LOGE(TAG, "Block %d overflow: offset=%u len=%u max=%u",
+                     i, (unsigned)detail.blocks[i].offset, (unsigned)expected_len, (unsigned)max_copy);
+            return;
+        }
+
+        uint8_t *block_buf = heap_caps_malloc(expected_len, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (block_buf == NULL) {
+            ESP_LOGE(TAG, "Block %d alloc failed (%u bytes)", i, (unsigned)expected_len);
+            return;
+        }
+
+        while (retry_count < DISPLAY_TASK_MAX_RETRIES && !block_ok) {
+            block_len = 0;
+            err = device_client_download_block(detail.display_code, i,
+                                              block_buf, expected_len, &block_len);
+            if (err != EA_OK) {
+                retry_count++;
+                ESP_LOGW(TAG, "Block %d download failed (retry %d/%d): %d",
+                         i, retry_count, DISPLAY_TASK_MAX_RETRIES, err);
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                continue;
+            }
+            block_ok = true;
+        }
+
+        if (!block_ok) {
+            ESP_LOGE(TAG, "Block %d download failed after %d retries", i, DISPLAY_TASK_MAX_RETRIES);
+            heap_caps_free(block_buf);
+            return;
+        }
+
+        memcpy(frame_buf + detail.blocks[i].offset, block_buf, block_len);
+        heap_caps_free(block_buf);
+        total_downloaded += block_len;
+        ESP_LOGI(TAG, "Block %d/%d downloaded, offset=%u len=%u total=%u",
+                 i, detail.block_count - 1,
+                 (unsigned)detail.blocks[i].offset, (unsigned)block_len,
+                 (unsigned)total_downloaded);
+    }
+
+    display_rotation_t rotation = DISPLAY_ROTATION_0;
+    if (task->width > task->height) {
+        rotation = DISPLAY_ROTATION_90;
+        ESP_LOGI(TAG, "Landscape image (%dx%d), rotating 90 degrees",
+                 task->width, task->height);
+    } else {
+        ESP_LOGI(TAG, "Portrait image (%dx%d), no rotation",
+                 task->width, task->height);
+    }
+
+    if (display_init(NULL, NULL) != EA_OK) {
+        ESP_LOGE(TAG, "Display init failed before refresh");
+        return;
+    }
+
+    display_frame_desc_t frame = {
+        .data = frame_buf,
+        .length = framebuffer_size,
+        .width = (uint16_t)task->width,
+        .height = (uint16_t)task->height,
+        .full_refresh = true,
+        .rotation = rotation,
+    };
+
+    err = display_refresh_sync(&frame, 60000);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "Display refresh failed: %d", err);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Display refresh completed for task: %s", detail.display_code);
+
+    err = device_client_complete_display(detail.display_code);
+    if (err != EA_OK) {
+        ESP_LOGW(TAG, "Complete display task failed: %d", err);
+    } else {
+        ESP_LOGI(TAG, "Display task completed: %s", detail.display_code);
+    }
+}
+
+/**
+ * @brief 统一心跳任务
+ *
+ * 流程：
+ * 1) NVS已有deviceCode -> 静默进入心跳轮询（不刷Success页）
+ * 2) 首次心跳判断注册状态
+ * 3) 未注册 -> register获取验证码 -> 显示验证码页
+ * 4) 每20秒心跳一次，检查状态/验证码/任务变化
+ * 5) 已注册且有心跳任务 -> 进入显示任务流程（后续阶段实现）
  */
 static void device_register_task(void *pvParameters)
 {
     (void)pvParameters;
 
     device_client_info_t info;
-    char stored_device_code[32] = {0};
     char last_verify_code[7] = {0};
+    bool is_paired = false;
+    bool need_display_pair_success = false;
 
-    ESP_LOGI(TAG, "Device registration task started");
+    ESP_LOGI(TAG, "Device main task started");
 
+    char stored_device_code[32] = {0};
     if (device_client_load_device_code(stored_device_code, sizeof(stored_device_code)) == EA_OK) {
-        ESP_LOGI(TAG, "Device code found in NVS: %s", stored_device_code);
-        display_success_info();
-        s_device_register_task_started = false;
-        vTaskDelete(NULL);
-        return;
-    }
-
-    /*
-     * 流程约定：
-     * 1) 先发心跳判断是否已注册
-     * 2) 未注册则发注册，获取并展示验证码
-     * 3) 之后每20秒心跳一次，未注册时若验证码为空或变化则刷新屏幕
-     */
-    ea_err_t err = device_client_heartbeat(&info);
-    if (err == EA_OK && info.registered) {
-        ESP_LOGI(TAG, "Device already registered by heartbeat, deviceCode=%s", info.device_code);
-        if (info.device_code[0] != '\0') {
-            (void)device_client_save_device_code(info.device_code);
-        }
-        display_success_info();
-        s_device_register_task_started = false;
-        vTaskDelete(NULL);
-        return;
-    }
-
-    if (err == EA_OK && !info.registered) {
-        err = device_client_register(&info);
-        if (err == EA_OK) {
-            if (info.registered) {
-                ESP_LOGI(TAG, "Device registered during register call, deviceCode=%s", info.device_code);
-                if (info.device_code[0] != '\0') {
-                    (void)device_client_save_device_code(info.device_code);
-                }
-                display_success_info();
-                s_device_register_task_started = false;
-                vTaskDelete(NULL);
-                return;
-            }
-
-            display_verify_code_info(info.verify_code);
-            snprintf(last_verify_code, sizeof(last_verify_code), "%s", info.verify_code);
-            ESP_LOGI(TAG, "Verify code displayed: %s", info.verify_code);
-        } else {
-            ESP_LOGW(TAG, "Register request failed: %d", err);
-            if (err == EA_ERR_NET_SERVER) {
-                display_sn_mismatch_info();
-                s_device_register_task_started = false;
-                vTaskDelete(NULL);
-                return;
-            }
-        }
-    } else {
-        ESP_LOGW(TAG, "Heartbeat request failed: %d", err);
-        /* TODO: 连接超时等网络异常仅日志，后续优化重试退避策略 */
+        ESP_LOGI(TAG, "Device code found in NVS: %s, entering paired mode", stored_device_code);
+        is_paired = true;
     }
 
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
+        memset(&info, 0, sizeof(info));
+        ea_err_t err = device_client_heartbeat(&info);
 
-        err = device_client_heartbeat(&info);
         if (err != EA_OK) {
             ESP_LOGW(TAG, "Heartbeat request failed: %d", err);
             if (err == EA_ERR_NET_SERVER) {
@@ -301,19 +392,39 @@ static void device_register_task(void *pvParameters)
                 vTaskDelete(NULL);
                 return;
             }
+            vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
             continue;
         }
 
         if (info.registered) {
-            ESP_LOGI(TAG, "Device paired by user, deviceCode=%s", info.device_code);
-            if (info.device_code[0] != '\0') {
-                (void)device_client_save_device_code(info.device_code);
+            if (!is_paired) {
+                ESP_LOGI(TAG, "Device paired by user, deviceCode=%s", info.device_code);
+                if (info.device_code[0] != '\0') {
+                    (void)device_client_save_device_code(info.device_code);
+                }
+                is_paired = true;
+                need_display_pair_success = true;
             }
-            display_success_info();
-            s_device_register_task_started = false;
-            vTaskDelete(NULL);
-            return;
+
+            if (need_display_pair_success) {
+                display_success_info();
+                need_display_pair_success = false;
+                ESP_LOGI(TAG, "Pair success displayed, entering task poll mode");
+            }
+
+            if (info.has_display_task) {
+                ESP_LOGI(TAG, "Display task found: displayCode=%s", info.display_task.display_code);
+                device_client_process_display_task(&info.display_task);
+            } else {
+                ESP_LOGI(TAG, "Heartbeat ok, no display task");
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
+            continue;
         }
+
+        /* 未注册状态 */
+        is_paired = false;
 
         if (info.verify_code[0] == '\0') {
             ESP_LOGI(TAG, "Heartbeat returned empty verifyCode, requesting register");
@@ -324,17 +435,17 @@ static void device_register_task(void *pvParameters)
                     if (info.device_code[0] != '\0') {
                         (void)device_client_save_device_code(info.device_code);
                     }
+                    is_paired = true;
+                    need_display_pair_success = true;
                     display_success_info();
-                    s_device_register_task_started = false;
-                    vTaskDelete(NULL);
-                    return;
+                    vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
+                    continue;
                 }
-
                 display_verify_code_info(info.verify_code);
                 snprintf(last_verify_code, sizeof(last_verify_code), "%s", info.verify_code);
-                ESP_LOGI(TAG, "Verify code refreshed by register fallback: %s", info.verify_code);
+                ESP_LOGI(TAG, "Verify code refreshed by register: %s", info.verify_code);
             } else {
-                ESP_LOGW(TAG, "Register fallback failed: %d", err);
+                ESP_LOGW(TAG, "Register request failed: %d", err);
                 if (err == EA_ERR_NET_SERVER) {
                     display_sn_mismatch_info();
                     s_device_register_task_started = false;
@@ -349,6 +460,8 @@ static void device_register_task(void *pvParameters)
         } else {
             ESP_LOGI(TAG, "Heartbeat unregistered, verify code unchanged");
         }
+
+        vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
     }
 }
 
@@ -374,7 +487,7 @@ static void prov_state_cb(prov_state_t state, void *user_data)
             xTaskCreatePinnedToCore(
                 device_register_task,
                 "device_reg",
-                8192,
+                12288,
                 NULL,
                 4,
                 NULL,
