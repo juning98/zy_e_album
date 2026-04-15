@@ -120,6 +120,17 @@ ea_err_t device_client_download_block(const char *display_code,
                                       size_t *out_len);
 
 /**
+ * @brief 上报分块下载完成
+ *
+ * @param display_code 显示任务编码
+ * @param block_index 分块索引（从0开始）
+ *
+ * @return EA_OK 成功
+ */
+ea_err_t device_client_complete_block(const char *display_code,
+                                      int block_index);
+
+/**
  * @brief 确认显示任务完成
  *
  * @param display_code 显示任务编码

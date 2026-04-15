@@ -291,6 +291,11 @@ static void device_client_process_display_task(const display_task_info_t *task)
         return;
     }
 
+    if (display_init(NULL, NULL) != EA_OK) {
+        ESP_LOGE(TAG, "Display init failed before getting framebuffer");
+        return;
+    }
+
     uint8_t *frame_buf = display_get_framebuffer();
     if (frame_buf == NULL) {
         ESP_LOGE(TAG, "Frame buffer not available");
@@ -341,17 +346,38 @@ static void device_client_process_display_task(const display_task_info_t *task)
             return;
         }
 
+        if (block_len != expected_len) {
+            ESP_LOGE(TAG, "Block %d length mismatch: actual=%u expected=%u",
+                     i, (unsigned)block_len, (unsigned)expected_len);
+            heap_caps_free(block_buf);
+            return;
+        }
+
+        uint32_t calc_crc32 = ea_crc32(block_buf, block_len);
+        if (calc_crc32 != detail.blocks[i].crc32) {
+            ESP_LOGE(TAG, "Block %d CRC mismatch: calc=0x%08X expected=0x%08X",
+                     i, calc_crc32, detail.blocks[i].crc32);
+            heap_caps_free(block_buf);
+            return;
+        }
+
         memcpy(frame_buf + detail.blocks[i].offset, block_buf, block_len);
         heap_caps_free(block_buf);
         total_downloaded += block_len;
+
+        err = device_client_complete_block(detail.display_code, i);
+        if (err != EA_OK) {
+            ESP_LOGW(TAG, "Block %d complete report failed: %d", i, err);
+        }
+
         ESP_LOGI(TAG, "Block %d/%d downloaded, offset=%u len=%u total=%u",
                  i, detail.block_count - 1,
                  (unsigned)detail.blocks[i].offset, (unsigned)block_len,
                  (unsigned)total_downloaded);
     }
 
-    /* 服务端字节流转为设备端帧缓冲格式 */
-    convert_stream_to_framebuffer(frame_buf, frame_buf, total_downloaded);
+    /* 服务端字节流转为设备端帧缓冲格式（按整帧像素转换） */
+    convert_stream_to_framebuffer(frame_buf, frame_buf, framebuffer_size);
 
     display_rotation_t rotation = DISPLAY_ROTATION_0;
     if (task->width > task->height) {
@@ -361,11 +387,6 @@ static void device_client_process_display_task(const display_task_info_t *task)
     } else {
         ESP_LOGI(TAG, "Portrait image (%dx%d), no rotation",
                  task->width, task->height);
-    }
-
-    if (display_init(NULL, NULL) != EA_OK) {
-        ESP_LOGE(TAG, "Display init failed before refresh");
-        return;
     }
 
     display_frame_desc_t frame = {
@@ -414,6 +435,11 @@ static void device_register_task(void *pvParameters)
 
     ESP_LOGI(TAG, "Device main task started");
 
+#if (INCLUDE_uxTaskGetStackHighWaterMark == 1)
+    ESP_LOGI(TAG, "device_reg stack watermark before loop: %u words",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
+#endif
+
     char stored_device_code[32] = {0};
     if (device_client_load_device_code(stored_device_code, sizeof(stored_device_code)) == EA_OK) {
         ESP_LOGI(TAG, "Device code found in NVS: %s, entering paired mode", stored_device_code);
@@ -454,7 +480,15 @@ static void device_register_task(void *pvParameters)
 
             if (info.has_display_task) {
                 ESP_LOGI(TAG, "Display task found: displayCode=%s", info.display_task.display_code);
+#if (INCLUDE_uxTaskGetStackHighWaterMark == 1)
+                ESP_LOGI(TAG, "device_reg stack watermark before task process: %u words",
+                         (unsigned)uxTaskGetStackHighWaterMark(NULL));
+#endif
                 device_client_process_display_task(&info.display_task);
+#if (INCLUDE_uxTaskGetStackHighWaterMark == 1)
+                ESP_LOGI(TAG, "device_reg stack watermark after task process: %u words",
+                         (unsigned)uxTaskGetStackHighWaterMark(NULL));
+#endif
             } else {
                 ESP_LOGI(TAG, "Heartbeat ok, no display task");
             }
@@ -527,7 +561,7 @@ static void prov_state_cb(prov_state_t state, void *user_data)
             xTaskCreatePinnedToCore(
                 device_register_task,
                 "device_reg",
-                12288,
+                16384,
                 NULL,
                 4,
                 NULL,

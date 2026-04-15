@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdlib.h>
 
 #include "cJSON.h"
 #include "esp_http_client.h"
@@ -16,6 +17,8 @@
 #include "esp_wifi.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "ea_log.h"
 
@@ -46,6 +49,7 @@ typedef struct {
     char *buf;
     size_t len;
     size_t used;
+    bool truncated;
 } device_http_resp_ctx_t;
 
 /**
@@ -65,6 +69,9 @@ static esp_err_t device_client_http_event_handler(esp_http_client_event_t *evt)
             memcpy(ctx->buf + ctx->used, evt->data, copy_len);
             ctx->used += copy_len;
             ctx->buf[ctx->used] = '\0';
+        }
+        if ((size_t)evt->data_len > copy_len) {
+            ctx->truncated = true;
         }
     }
 
@@ -115,6 +122,7 @@ static ea_err_t device_client_http_post(const char *path,
         .buf = response,
         .len = response_len,
         .used = 0U,
+        .truncated = false,
     };
 
     if (response_len > 0U) {
@@ -163,6 +171,9 @@ static ea_err_t device_client_http_post(const char *path,
 
     EA_LOGI(TAG, "HTTP status=%d content_length=%d body_len=%u", status_code, content_length, (unsigned)resp_ctx.used);
     EA_LOGI(TAG, "HTTP body=%s", response);
+    if (resp_ctx.truncated) {
+        EA_LOGW(TAG, "HTTP body truncated, buf=%u used=%u", (unsigned)response_len, (unsigned)resp_ctx.used);
+    }
 
     esp_http_client_cleanup(client);
 
@@ -362,11 +373,19 @@ ea_err_t device_client_heartbeat(device_client_info_t *out_info)
     char mac[18];
     char sn[20];
     char ip[16];
-    char payload[128];
+    char payload[192];
     char response[512];
+    char stored_device_code[32] = {0};
 
     device_client_build_identity(mac, sizeof(mac), sn, sizeof(sn), ip, sizeof(ip));
-    snprintf(payload, sizeof(payload), "{\"mac\":\"%s\",\"sn\":\"%s\",\"ip\":\"%s\"}", mac, sn, ip);
+    if (device_client_load_device_code(stored_device_code, sizeof(stored_device_code)) == EA_OK &&
+        stored_device_code[0] != '\0') {
+        snprintf(payload, sizeof(payload),
+                 "{\"mac\":\"%s\",\"sn\":\"%s\",\"ip\":\"%s\",\"deviceCode\":\"%s\"}",
+                 mac, sn, ip, stored_device_code);
+    } else {
+        snprintf(payload, sizeof(payload), "{\"mac\":\"%s\",\"sn\":\"%s\",\"ip\":\"%s\"}", mac, sn, ip);
+    }
 
     ea_err_t err = device_client_http_post(API_HEARTBEAT_PATH, payload, response, sizeof(response));
     if (err != EA_OK) {
@@ -448,6 +467,7 @@ ea_err_t device_client_http_get(const char *path,
         .buf = response,
         .len = response_len,
         .used = 0U,
+        .truncated = false,
     };
 
     if (response_len > 0U) {
@@ -489,6 +509,11 @@ ea_err_t device_client_http_get(const char *path,
 
     esp_http_client_cleanup(client);
 
+    if (resp_ctx.truncated) {
+        EA_LOGW(TAG, "HTTP GET body truncated, buf=%u used=%u url=%s",
+                (unsigned)response_len, (unsigned)resp_ctx.used, url);
+    }
+
     if (status_code != 200) {
         EA_LOGE(TAG, "HTTP GET status=%d url=%s", status_code, url);
         return EA_ERR_NET_CONNECT;
@@ -507,17 +532,27 @@ ea_err_t device_client_fetch_display_info(const char *display_code,
     char path[128];
     snprintf(path, sizeof(path), "/v1/album/devices/client/display/%s/info", display_code);
 
-    char response[2048];
-    ea_err_t err = device_client_http_get(path, response, sizeof(response));
+    enum { DISPLAY_INFO_RESP_BUF_SIZE = 8192 };
+    char *response = (char *)malloc(DISPLAY_INFO_RESP_BUF_SIZE);
+    if (response == NULL) {
+        return EA_ERR_NO_MEM;
+    }
+
+    ea_err_t err = device_client_http_get(path, response, DISPLAY_INFO_RESP_BUF_SIZE);
     if (err != EA_OK) {
+        free(response);
         return err;
     }
 
     cJSON *root = cJSON_Parse(response);
     if (root == NULL) {
-        EA_LOGE(TAG, "Display info JSON parse failed");
+        EA_LOGE(TAG, "Display info JSON parse failed, body_len=%u body=%s",
+                (unsigned)strlen(response), response);
+        free(response);
         return EA_ERR_NET_PARSE;
     }
+
+    free(response);
 
     cJSON *code = cJSON_GetObjectItem(root, "code");
     if (!cJSON_IsNumber(code) || code->valueint != 200) {
@@ -557,17 +592,24 @@ ea_err_t device_client_fetch_display_info(const char *display_code,
     if (cJSON_IsNumber(bc)) {
         out_task->block_count = bc->valueint;
     }
-cJSON *ts = cJSON_GetObjectItem(data, "totalSize");
-        if (cJSON_IsNumber(ts)) {
-            out_task->total_size = ts->valueint;
-        }
+    cJSON *ts = cJSON_GetObjectItem(data, "totalSize");
+    if (cJSON_IsNumber(ts)) {
+        out_task->total_size = ts->valueint;
+    }
 
     cJSON *blocks = cJSON_GetObjectItem(data, "blocks");
     if (cJSON_IsArray(blocks)) {
-        int count = cJSON_GetArraySize(blocks);
+        int arr_count = cJSON_GetArraySize(blocks);
+        if (out_task->block_count > 0 && out_task->block_count != arr_count) {
+            EA_LOGW(TAG, "blockCount mismatch: declared=%d array=%d", out_task->block_count, arr_count);
+        }
+
+        int count = arr_count;
         if (count > 64) {
+            EA_LOGW(TAG, "blocks array too large: %d, truncating to 64", count);
             count = 64;
         }
+
         out_task->block_count = count;
         for (int i = 0; i < count; i++) {
             cJSON *blk = cJSON_GetArrayItem(blocks, i);
@@ -576,15 +618,13 @@ cJSON *ts = cJSON_GetObjectItem(data, "totalSize");
                 cJSON *off = cJSON_GetObjectItem(blk, "offset");
                 cJSON *len = cJSON_GetObjectItem(blk, "length");
                 cJSON *crc = cJSON_GetObjectItem(blk, "crc32");
-                if (cJSON_IsNumber(bi)) out_task->blocks[i].block_index = bi->valueint;
+                out_task->blocks[i].block_index = cJSON_IsNumber(bi) ? bi->valueint : i;
                 if (cJSON_IsNumber(off)) out_task->blocks[i].offset = off->valueint;
                 if (cJSON_IsNumber(len)) out_task->blocks[i].length = len->valueint;
                 if (cJSON_IsNumber(crc)) out_task->blocks[i].crc32 = (uint32_t)crc->valuedouble;
             }
         }
     }
-
-}
 
     cJSON_Delete(root);
     EA_LOGI(TAG, "Display info: code=%s size=%dx%d blocks=%d total=%d",
@@ -624,12 +664,14 @@ ea_err_t device_client_download_block(const char *display_code,
     esp_http_client_set_header(client, "Accept", "application/octet-stream");
     esp_http_client_set_header(client, "Connection", "close");
 
-    esp_err_t err = esp_http_client_perform(client);
+    esp_err_t err = esp_http_client_open(client, 0);
     if (err != ESP_OK) {
         EA_LOGE(TAG, "Block download failed: %s, block=%d", esp_err_to_name(err), block_index);
         esp_http_client_cleanup(client);
         return EA_ERR_NET_CONNECT;
     }
+
+    int content_length = esp_http_client_fetch_headers(client);
 
     int status_code = esp_http_client_get_status_code(client);
     if (status_code != 200) {
@@ -638,17 +680,82 @@ ea_err_t device_client_download_block(const char *display_code,
         return EA_ERR_NET_CONNECT;
     }
 
-    int content_length = esp_http_client_get_content_length(client);
-    int read_len = esp_http_client_read_response(client, (char *)out_buf, (int)buf_size);
+    if (content_length > 0 && (size_t)content_length > buf_size) {
+        EA_LOGE(TAG, "Block too large: block=%d len=%d buf=%u", block_index, content_length, (unsigned)buf_size);
+        esp_http_client_cleanup(client);
+        return EA_ERR_INVALID;
+    }
+
+    size_t total_read = 0;
+    while (total_read < buf_size) {
+        int read_len = esp_http_client_read(client,
+                                            (char *)out_buf + total_read,
+                                            (int)(buf_size - total_read));
+        if (read_len < 0) {
+            EA_LOGE(TAG, "Block read error, block=%d", block_index);
+            esp_http_client_cleanup(client);
+            return EA_ERR_NET_CONNECT;
+        }
+        if (read_len == 0) {
+            if (esp_http_client_is_complete_data_received(client)) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        total_read += (size_t)read_len;
+    }
+
     esp_http_client_cleanup(client);
 
-    if (read_len <= 0) {
+    if (total_read == 0U) {
         EA_LOGE(TAG, "Block read failed, block=%d", block_index);
         return EA_ERR_NET_PARSE;
     }
 
-    *out_len = (size_t)read_len;
-    EA_LOGI(TAG, "Block downloaded: index=%d len=%d/%d", block_index, read_len, content_length);
+    *out_len = total_read;
+    EA_LOGI(TAG, "Block downloaded: index=%d len=%u/%d", block_index, (unsigned)total_read, content_length);
+    return EA_OK;
+}
+
+ea_err_t device_client_complete_block(const char *display_code,
+                                      int block_index)
+{
+    if (display_code == NULL || block_index < 0) {
+        return EA_ERR_INVALID;
+    }
+
+    char mac[18];
+    char sn[20];
+    char ip[16];
+    char payload[192];
+    char response[256];
+    char device_code[32] = {0};
+
+    device_client_build_identity(mac, sizeof(mac), sn, sizeof(sn), ip, sizeof(ip));
+
+    if (device_client_load_device_code(device_code, sizeof(device_code)) == EA_OK &&
+        device_code[0] != '\0') {
+        snprintf(payload, sizeof(payload),
+                 "{\"deviceCode\":\"%s\",\"mac\":\"%s\",\"blockIndex\":%d}",
+                 device_code, mac, block_index);
+    } else {
+        snprintf(payload, sizeof(payload),
+                 "{\"mac\":\"%s\",\"blockIndex\":%d}",
+                 mac, block_index);
+    }
+
+    char path[160];
+    snprintf(path, sizeof(path),
+             "/v1/album/devices/client/display/%s/block/%d/complete",
+             display_code, block_index);
+
+    ea_err_t err = device_client_http_post(path, payload, response, sizeof(response));
+    if (err != EA_OK) {
+        return err;
+    }
+
+    EA_LOGI(TAG, "Block complete reported: display=%s block=%d", display_code, block_index);
     return EA_OK;
 }
 
@@ -661,13 +768,17 @@ ea_err_t device_client_complete_display(const char *display_code)
     char mac[18];
     char sn[20];
     char ip[16];
-    char payload[128];
+    char payload[160];
     char response[256];
+    char device_code[32] = {0};
 
     device_client_build_identity(mac, sizeof(mac), sn, sizeof(sn), ip, sizeof(ip));
-
-    device_client_load_device_code(sn, sizeof(sn));
-    snprintf(payload, sizeof(payload), "{\"deviceCode\":\"%s\",\"mac\":\"%s\"}", sn, mac);
+    if (device_client_load_device_code(device_code, sizeof(device_code)) == EA_OK &&
+        device_code[0] != '\0') {
+        snprintf(payload, sizeof(payload), "{\"deviceCode\":\"%s\",\"mac\":\"%s\"}", device_code, mac);
+    } else {
+        snprintf(payload, sizeof(payload), "{\"mac\":\"%s\"}", mac);
+    }
 
     char path[128];
     snprintf(path, sizeof(path), "/v1/album/devices/client/display/%s/complete", display_code);
