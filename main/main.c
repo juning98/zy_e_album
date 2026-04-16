@@ -34,6 +34,7 @@ static const char *TAG = "main";
  * 注意：短按/长按时间阈值后续会在按钮事件处理中统一管理
  */
 #define BUTTON_GPIO_NUM GPIO_NUM_0
+#define BUTTON_WHITE_GPIO_NUM GPIO_NUM_4
 #define BUTTON_LONG_PRESS_TIME_MS 3000  /**< 长按触发时间阈值（毫秒） */
 #define BUTTON_SHORT_PRESS_TIME_MS 50   /**< 短按消抖时间（毫秒），防止抖动误触 */
 #define BUTTON_POLL_INTERVAL_MS 50     /**< 按钮轮询间隔（毫秒） */
@@ -47,6 +48,7 @@ static const char *TAG = "main";
 #endif
 
 #define DEVICE_EINK_REFRESH_INTERVAL_MS 20000
+#define DISPLAY_ANTI_BURN_INTERVAL_MS (4ULL * 60ULL * 60ULL * 1000ULL)
 
 #define DISPLAY_TASK_MAX_RETRIES 3
 
@@ -63,6 +65,7 @@ typedef enum {
     BUTTON_EVENT_PRESSED,        /**< 按钮按下 */
     BUTTON_EVENT_SHORT_PRESS,    /**< 短按释放（按下后短于长按阈值） */
     BUTTON_EVENT_LONG_PRESS,     /**< 长按释放（按下后达到长按阈值） */
+    BUTTON_EVENT_WHITE_REFRESH,  /**< GPIO4按下触发白刷 */
 } button_event_t;
 
 /**
@@ -74,6 +77,7 @@ static volatile button_event_t s_button_event = BUTTON_EVENT_NONE;
  * @brief 注册任务运行标志，避免重复创建
  */
 static bool s_device_register_task_started = false;
+static int64_t s_last_whitening_ms = 0;
 
 /**
  * @brief 显示配网信息
@@ -250,12 +254,61 @@ static display_color_t stream_to_display_color(uint8_t pixel)
  * @param pixel_count 像素总数
  */
 static void convert_stream_to_framebuffer(uint8_t *frame_buf,
-                                         const uint8_t *stream_data,
-                                         size_t pixel_count)
+                                          const uint8_t *stream_data,
+                                          size_t pixel_count)
 {
     for (size_t i = 0; i < pixel_count; i++) {
         frame_buf[i] = (uint8_t)stream_to_display_color(stream_data[i]);
     }
+}
+
+/**
+ * @brief 按周期执行防烧屏白刷
+ *
+ * 每4小时执行一次全屏白刷，然后继续显示业务画面。
+ */
+static void display_run_anti_burn_cycle_if_needed(void)
+{
+    int64_t now_ms = esp_timer_get_time() / 1000;
+
+    if (s_last_whitening_ms == 0) {
+        s_last_whitening_ms = now_ms;
+        return;
+    }
+
+    if ((now_ms - s_last_whitening_ms) < (int64_t)DISPLAY_ANTI_BURN_INTERVAL_MS) {
+        return;
+    }
+
+    ESP_LOGI(TAG, "Anti-burn cycle triggered, refreshing full white screen");
+    ea_err_t err = display_fill_screen(DISPLAY_COLOR_WHITE, true);
+    if (err != EA_OK) {
+        ESP_LOGW(TAG, "Anti-burn white refresh failed: %d", err);
+        return;
+    }
+
+    s_last_whitening_ms = now_ms;
+    ESP_LOGI(TAG, "Anti-burn white refresh completed");
+}
+
+/**
+ * @brief 立即执行一次全白刷新
+ */
+static void display_force_white_refresh(void)
+{
+    if (display_init(NULL, NULL) != EA_OK) {
+        ESP_LOGE(TAG, "Display init failed before force white refresh");
+        return;
+    }
+
+    ea_err_t err = display_fill_screen(DISPLAY_COLOR_WHITE, true);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "Force white refresh failed: %d", err);
+        return;
+    }
+
+    s_last_whitening_ms = esp_timer_get_time() / 1000;
+    ESP_LOGI(TAG, "Force white refresh completed");
 }
 
 /**
@@ -295,6 +348,8 @@ static void device_client_process_display_task(const display_task_info_t *task)
         ESP_LOGE(TAG, "Display init failed before getting framebuffer");
         return;
     }
+
+    display_run_anti_burn_cycle_if_needed();
 
     uint8_t *frame_buf = display_get_framebuffer();
     if (frame_buf == NULL) {
@@ -583,19 +638,20 @@ static void prov_state_cb(prov_state_t state, void *user_data)
 /**
  * @brief 初始化按钮GPIO
  *
- * 配置GPIO0为输入模式，启用内部上拉电阻。
+ * 配置GPIO0/GPIO4为输入模式，启用内部上拉电阻。
  */
 static void button_gpio_init(void)
 {
     gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << BUTTON_GPIO_NUM),
+        .pin_bit_mask = (1ULL << BUTTON_GPIO_NUM) | (1ULL << BUTTON_WHITE_GPIO_NUM),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
     gpio_config(&io_conf);
-    ESP_LOGI(TAG, "Button GPIO initialized: GPIO%d", BUTTON_GPIO_NUM);
+    ESP_LOGI(TAG, "Button GPIO initialized: GPIO%d (long press), GPIO%d (white refresh)",
+             BUTTON_GPIO_NUM, BUTTON_WHITE_GPIO_NUM);
 }
 
 /**
@@ -614,11 +670,21 @@ static void button_task(void *pvParameters)
 
     int64_t press_start_time = 0;
     bool is_pressed = false;
+    bool white_is_pressed = false;
 
     ESP_LOGI(TAG, "Button task started");
 
     while (1) {
         bool current_level = gpio_get_level(BUTTON_GPIO_NUM) == 0;
+        bool white_current_level = gpio_get_level(BUTTON_WHITE_GPIO_NUM) == 0;
+
+        if (white_current_level && !white_is_pressed) {
+            white_is_pressed = true;
+            s_button_event = BUTTON_EVENT_WHITE_REFRESH;
+            ESP_LOGI(TAG, "White refresh button pressed (GPIO%d)", BUTTON_WHITE_GPIO_NUM);
+        } else if (!white_current_level && white_is_pressed) {
+            white_is_pressed = false;
+        }
 
         if (current_level && !is_pressed) {
             is_pressed = true;
@@ -696,6 +762,10 @@ static void handle_button_event(prov_ctx_t *prov)
         ESP_LOGI(TAG, "=== Button: Long press detected - starting provisioning ===");
         prov_clear_config();
         prov_start(prov);
+    } else if (s_button_event == BUTTON_EVENT_WHITE_REFRESH) {
+        s_button_event = BUTTON_EVENT_NONE;
+        ESP_LOGI(TAG, "=== Button: GPIO4 pressed - force white refresh ===");
+        display_force_white_refresh();
     }
     /* TODO: 后续添加短按处理 */
 }
