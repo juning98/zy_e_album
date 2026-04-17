@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 
 #include "ea_log.h"
@@ -50,12 +51,20 @@ static const char *TAG = "main";
 #define DEVICE_EINK_REFRESH_INTERVAL_MS 20000
 #define DISPLAY_ANTI_BURN_INTERVAL_MS (4ULL * 60ULL * 60ULL * 1000ULL)
 
+// 临时颜色块屏幕显示 0: 关闭 1: 开启
+#define ENABLE_TEMP_COLOR_BLOCKS_SCREEN 1
+
 #define DISPLAY_TASK_MAX_RETRIES 3
+#define ALBUM_NVS_NAMESPACE "album"
+#define ALBUM_NVS_KEY_LAST_DISPLAY "last_disp_code"
 
 static void album_app_task(void *pvParameters);
 static void button_task(void *pvParameters);
 
 static void device_register_task(void *pvParameters);
+
+static void save_last_display_code(const char *display_code);
+static bool load_last_display_code(char *out_display_code, size_t out_len);
 
 /**
  * @brief 按钮事件类型
@@ -78,6 +87,9 @@ static volatile button_event_t s_button_event = BUTTON_EVENT_NONE;
  */
 static bool s_device_register_task_started = false;
 static int64_t s_last_whitening_ms = 0;
+#if (ENABLE_TEMP_COLOR_BLOCKS_SCREEN == 1)
+static bool s_temp_color_blocks_shown = false;
+#endif
 
 /**
  * @brief 显示配网信息
@@ -311,6 +323,128 @@ static void display_force_white_refresh(void)
     ESP_LOGI(TAG, "Force white refresh completed");
 }
 
+#if (ENABLE_TEMP_COLOR_BLOCKS_SCREEN == 1)
+/**
+ * @brief 临时显示全屏色块测试画面（用于相框定制）
+ */
+static void display_show_color_blocks_screen(void)
+{
+    if (display_init(NULL, NULL) != EA_OK) {
+        ESP_LOGE(TAG, "Display init failed before color blocks screen");
+        return;
+    }
+
+    uint8_t *frame_buf = display_get_framebuffer();
+    if (frame_buf == NULL) {
+        ESP_LOGE(TAG, "Frame buffer not available for color blocks screen");
+        return;
+    }
+
+    const uint16_t panel_width = CONFIG_EA_DISPLAY_WIDTH;
+    const uint16_t panel_height = CONFIG_EA_DISPLAY_HEIGHT;
+    const int rows = 4;
+    const int cols = 3;
+
+    const display_color_t palette[] = {
+        DISPLAY_COLOR_WHITE,
+        DISPLAY_COLOR_BLACK,
+        DISPLAY_COLOR_RED,
+        DISPLAY_COLOR_YELLOW,
+        DISPLAY_COLOR_BLUE,
+        DISPLAY_COLOR_GREEN,
+        DISPLAY_COLOR_WHITE,
+        DISPLAY_COLOR_RED,
+        DISPLAY_COLOR_YELLOW,
+        DISPLAY_COLOR_BLUE,
+        DISPLAY_COLOR_GREEN,
+        DISPLAY_COLOR_BLACK,
+    };
+
+    for (uint16_t y = 0; y < panel_height; y++) {
+        int row = (int)((uint32_t)y * (uint32_t)rows / (uint32_t)panel_height);
+        if (row >= rows) {
+            row = rows - 1;
+        }
+        for (uint16_t x = 0; x < panel_width; x++) {
+            int col = (int)((uint32_t)x * (uint32_t)cols / (uint32_t)panel_width);
+            if (col >= cols) {
+                col = cols - 1;
+            }
+            int block_idx = row * cols + col;
+            frame_buf[(size_t)y * panel_width + x] = (uint8_t)palette[block_idx];
+        }
+    }
+
+    for (int c = 1; c < cols; c++) {
+        uint16_t x = (uint16_t)((uint32_t)panel_width * (uint32_t)c / (uint32_t)cols);
+        display_draw_vline(x, 0, panel_height - 1, DISPLAY_COLOR_BLACK);
+    }
+    for (int r = 1; r < rows; r++) {
+        uint16_t y = (uint16_t)((uint32_t)panel_height * (uint32_t)r / (uint32_t)rows);
+        display_draw_hline(0, y, panel_width - 1, DISPLAY_COLOR_BLACK);
+    }
+
+    ea_err_t err = display_update(true, 30000);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "Color blocks screen update failed: %d", err);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Color blocks screen displayed");
+}
+#endif
+
+/**
+ * @brief 保存最近一次成功显示的任务编码
+ */
+static void save_last_display_code(const char *display_code)
+{
+    if (display_code == NULL || display_code[0] == '\0') {
+        return;
+    }
+
+    nvs_handle_t nvs = 0;
+    esp_err_t err = nvs_open(ALBUM_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Open album NVS failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    err = nvs_set_str(nvs, ALBUM_NVS_KEY_LAST_DISPLAY, display_code);
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Save last display code failed: %s", esp_err_to_name(err));
+    }
+}
+
+/**
+ * @brief 读取最近一次成功显示的任务编码
+ */
+static bool load_last_display_code(char *out_display_code, size_t out_len)
+{
+    if (out_display_code == NULL || out_len == 0U) {
+        return false;
+    }
+
+    out_display_code[0] = '\0';
+
+    nvs_handle_t nvs = 0;
+    esp_err_t err = nvs_open(ALBUM_NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (err != ESP_OK) {
+        return false;
+    }
+
+    size_t len = out_len;
+    err = nvs_get_str(nvs, ALBUM_NVS_KEY_LAST_DISPLAY, out_display_code, &len);
+    nvs_close(nvs);
+
+    return (err == ESP_OK && out_display_code[0] != '\0');
+}
+
 /**
  * @brief 处理显示任务：下载分块数据并刷新屏幕
  *
@@ -435,20 +569,22 @@ static void device_client_process_display_task(const display_task_info_t *task)
     convert_stream_to_framebuffer(frame_buf, frame_buf, framebuffer_size);
 
     display_rotation_t rotation = DISPLAY_ROTATION_0;
-    if (task->width > task->height) {
+    int image_width = (detail.width > 0) ? detail.width : task->width;
+    int image_height = (detail.height > 0) ? detail.height : task->height;
+    if (image_width > image_height) {
         rotation = DISPLAY_ROTATION_90;
         ESP_LOGI(TAG, "Landscape image (%dx%d), rotating 90 degrees",
-                 task->width, task->height);
+                 image_width, image_height);
     } else {
         ESP_LOGI(TAG, "Portrait image (%dx%d), no rotation",
-                 task->width, task->height);
+                 image_width, image_height);
     }
 
     display_frame_desc_t frame = {
         .data = frame_buf,
         .length = framebuffer_size,
-        .width = (uint16_t)task->width,
-        .height = (uint16_t)task->height,
+        .width = (uint16_t)image_width,
+        .height = (uint16_t)image_height,
         .full_refresh = true,
         .rotation = rotation,
     };
@@ -466,6 +602,7 @@ static void device_client_process_display_task(const display_task_info_t *task)
         ESP_LOGW(TAG, "Complete display task failed: %d", err);
     } else {
         ESP_LOGI(TAG, "Display task completed: %s", detail.display_code);
+        save_last_display_code(detail.display_code);
     }
 }
 
@@ -487,8 +624,18 @@ static void device_register_task(void *pvParameters)
     char last_verify_code[7] = {0};
     bool is_paired = false;
     bool need_display_pair_success = false;
+    bool startup_latest_checked = false;
+    bool startup_fallback_used = false;
+    bool startup_force_redraw_pending = false;
 
     ESP_LOGI(TAG, "Device main task started");
+
+#if (ENABLE_TEMP_COLOR_BLOCKS_SCREEN == 1)
+    if (!s_temp_color_blocks_shown) {
+        display_show_color_blocks_screen();
+        s_temp_color_blocks_shown = true;
+    }
+#endif
 
 #if (INCLUDE_uxTaskGetStackHighWaterMark == 1)
     ESP_LOGI(TAG, "device_reg stack watermark before loop: %u words",
@@ -499,6 +646,8 @@ static void device_register_task(void *pvParameters)
     if (device_client_load_device_code(stored_device_code, sizeof(stored_device_code)) == EA_OK) {
         ESP_LOGI(TAG, "Device code found in NVS: %s, entering paired mode", stored_device_code);
         is_paired = true;
+        startup_force_redraw_pending = true;
+        ESP_LOGI(TAG, "Startup pull: will request latest task from heartbeat first");
     }
 
     while (1) {
@@ -507,6 +656,19 @@ static void device_register_task(void *pvParameters)
 
         if (err != EA_OK) {
             ESP_LOGW(TAG, "Heartbeat request failed: %d", err);
+
+            if (is_paired && !startup_latest_checked && !startup_fallback_used) {
+                char last_display_code[32] = {0};
+                if (load_last_display_code(last_display_code, sizeof(last_display_code))) {
+                    display_task_info_t startup_task = {0};
+                    snprintf(startup_task.display_code, sizeof(startup_task.display_code), "%s", last_display_code);
+                    ESP_LOGW(TAG, "Startup latest pull failed, fallback to last display code=%s", startup_task.display_code);
+                    device_client_process_display_task(&startup_task);
+                    startup_fallback_used = true;
+                }
+                startup_latest_checked = true;
+            }
+
             if (err == EA_ERR_NET_SERVER) {
                 display_sn_mismatch_info();
                 s_device_register_task_started = false;
@@ -515,6 +677,10 @@ static void device_register_task(void *pvParameters)
             }
             vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
             continue;
+        }
+
+        if (!startup_latest_checked) {
+            startup_latest_checked = true;
         }
 
         if (info.registered) {
@@ -534,18 +700,34 @@ static void device_register_task(void *pvParameters)
             }
 
             if (info.has_display_task) {
+                char completed_display_code[32] = {0};
+                if (load_last_display_code(completed_display_code, sizeof(completed_display_code)) &&
+                    strcmp(completed_display_code, info.display_task.display_code) == 0 &&
+                    !startup_force_redraw_pending) {
+                    ESP_LOGI(TAG, "Display task already completed locally, skip redraw: %s",
+                             info.display_task.display_code);
+                    vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
+                    continue;
+                }
+
+                if (startup_force_redraw_pending) {
+                    ESP_LOGI(TAG, "Startup first pull: force redraw from latest server task");
+                }
+
                 ESP_LOGI(TAG, "Display task found: displayCode=%s", info.display_task.display_code);
 #if (INCLUDE_uxTaskGetStackHighWaterMark == 1)
                 ESP_LOGI(TAG, "device_reg stack watermark before task process: %u words",
                          (unsigned)uxTaskGetStackHighWaterMark(NULL));
 #endif
                 device_client_process_display_task(&info.display_task);
+                startup_force_redraw_pending = false;
 #if (INCLUDE_uxTaskGetStackHighWaterMark == 1)
                 ESP_LOGI(TAG, "device_reg stack watermark after task process: %u words",
                          (unsigned)uxTaskGetStackHighWaterMark(NULL));
 #endif
             } else {
                 ESP_LOGI(TAG, "Heartbeat ok, no display task");
+                startup_force_redraw_pending = false;
             }
 
             vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
