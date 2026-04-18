@@ -52,7 +52,7 @@ static const char *TAG = "main";
 #define DISPLAY_ANTI_BURN_INTERVAL_MS (4ULL * 60ULL * 60ULL * 1000ULL)
 
 // 临时颜色块屏幕显示 0: 关闭 1: 开启
-#define ENABLE_TEMP_COLOR_BLOCKS_SCREEN 1
+#define ENABLE_TEMP_COLOR_BLOCKS_SCREEN 0
 
 #define DISPLAY_TASK_MAX_RETRIES 3
 #define ALBUM_NVS_NAMESPACE "album"
