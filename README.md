@@ -144,3 +144,9 @@ zy_e_album/
 - 实现 STA 模式 WiFi 连接
 - 实现 NVS 配置持久化
 - 优化 WiFi 连接稳定性
+
+## 项目文档
+
+- `CLAUDE.md`：产品需求与协议说明
+- `PHASE1_HANDOVER.md`：第一阶段交接说明（给接手同事）
+- `DEVELOPMENT_MANUAL.md`：开发手册（构建、联调、排障）
