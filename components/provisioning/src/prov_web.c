@@ -67,6 +67,8 @@ typedef struct prov_ctx_t {
     int retry_count;
     int retry_interval;
     prov_wifi_retry_state_t retry_state;
+    bool auto_reconnect_enabled;
+    TaskHandle_t reconnect_task_handle;
 } prov_ctx_t;
 
 static prov_ctx_t *s_prov_ctx = NULL;
@@ -76,6 +78,7 @@ static esp_event_handler_instance_t s_instance_ip_event;
 static bool s_wifi_inited = false;
 
 static void prov_connect_task(void *pvParameters);
+static void prov_auto_reconnect_task(void *pvParameters);
 static esp_err_t ensure_event_loop(void);
 
 static const char s_html_page[] = R"rawliteral(
@@ -504,12 +507,32 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *disconn = (wifi_event_sta_disconnected_t *)event_data;
         ESP_LOGW(TAG, "WiFi disconnected, reason: %d", disconn->reason);
+        
         if (ctx->retry_state == PROV_WIFI_RETRY_STATE_CONNECTING) {
             xEventGroupSetBits(ctx->event_group, PROV_EVENT_GROUP_BIT_DISCONNECTED);
+        } else if (ctx->auto_reconnect_enabled) {
+            ESP_LOGI(TAG, "WiFi disconnected, starting auto-reconnect...");
+            if (ctx->reconnect_task_handle == NULL) {
+                xTaskCreatePinnedToCore(
+                    prov_auto_reconnect_task,
+                    "wifi_reconnect",
+                    4096,
+                    ctx,
+                    5,
+                    &ctx->reconnect_task_handle,
+                    0
+                );
+            }
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         if (ctx->retry_state == PROV_WIFI_RETRY_STATE_CONNECTING) {
             xEventGroupSetBits(ctx->event_group, PROV_EVENT_GROUP_BIT_CONNECTED);
+        } else if (ctx->state == PROV_STATE_SUCCESS) {
+            ESP_LOGI(TAG, "WiFi reconnected successfully!");
+            if (ctx->reconnect_task_handle != NULL) {
+                vTaskDelete(ctx->reconnect_task_handle);
+                ctx->reconnect_task_handle = NULL;
+            }
         }
     }
 }
@@ -640,6 +663,7 @@ static ea_err_t wifi_connect_sta(prov_ctx_t *ctx, bool first_init)
 
     if (bits & PROV_EVENT_GROUP_BIT_CONNECTED) {
         ESP_LOGI(TAG, "WiFi connected to: %s", ctx->ssid);
+        ctx->auto_reconnect_enabled = true;
         return EA_OK;
     }
 
@@ -836,6 +860,56 @@ static void prov_connect_task(void *pvParameters)
 }
 
 /**
+ * @brief WiFi自动重连任务
+ *
+ * @param pvParameters 配网上下文
+ *
+ * 尝试无限次重连WiFi，直到成功
+ */
+static void prov_auto_reconnect_task(void *pvParameters)
+{
+    prov_ctx_t *ctx = (prov_ctx_t *)pvParameters;
+    if (ctx == NULL) {
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "Auto-reconnect task started");
+
+    int reconnect_attempt = 0;
+    
+    while (1) {
+        reconnect_attempt++;
+        ESP_LOGI(TAG, "Auto-reconnect attempt %d...", reconnect_attempt);
+
+        // 指数退避延迟
+        int delay_ms;
+        switch (reconnect_attempt % 4) {
+            case 1: delay_ms = 2000; break;
+            case 2: delay_ms = 4000; break;
+            case 3: delay_ms = 8000; break;
+            default: delay_ms = 16000; break;
+        }
+        ESP_LOGI(TAG, "Waiting %d ms before reconnect...", delay_ms);
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+
+        // 尝试重新连接
+        esp_err_t err = esp_wifi_connect();
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Reconnect initiated, waiting for connection...");
+        } else {
+            ESP_LOGW(TAG, "esp_wifi_connect failed: %s", esp_err_to_name(err));
+            // 如果连接调用失败，可能需要先停止再启动WiFi
+            esp_wifi_stop();
+            vTaskDelay(pdMS_TO_TICKS(500));
+            esp_wifi_start();
+            vTaskDelay(pdMS_TO_TICKS(500));
+            esp_wifi_connect();
+        }
+    }
+}
+
+/**
  * @brief 根据NVS状态处理配网启动
  *
  * @param ctx 配网上下文
@@ -914,6 +988,8 @@ prov_ctx_t *prov_init(void)
     ctx->ap_netif = NULL;
     ctx->sta_netif = NULL;
     ctx->retry_state = PROV_WIFI_RETRY_STATE_IDLE;
+    ctx->auto_reconnect_enabled = false;
+    ctx->reconnect_task_handle = NULL;
 
     ctx->has_nvs_config = prov_nvs_has_wifi_config();
     ESP_LOGI(TAG, "NVS has WiFi config: %s", ctx->has_nvs_config ? "yes" : "no");
@@ -997,6 +1073,12 @@ ea_err_t prov_start(prov_ctx_t *ctx)
 void prov_stop(prov_ctx_t *ctx)
 {
     if (ctx == NULL) return;
+
+    if (ctx->reconnect_task_handle != NULL) {
+        vTaskDelete(ctx->reconnect_task_handle);
+        ctx->reconnect_task_handle = NULL;
+    }
+    ctx->auto_reconnect_enabled = false;
 
     if (ctx->http_server) {
         stop_web_server(ctx->http_server);
