@@ -1,54 +1,111 @@
+/**
+ * @file ea_err.h
+ * @brief 统一错误码定义
+ *
+ * 本模块定义了项目统一的错误码类型和错误码值。
+ * 所有组件的函数返回值都应使用 ea_err_t 类型。
+ *
+ * 错误码设计：
+ *   - 0：成功 (EA_OK)
+ *   - 1-999：通用错误
+ *   - 0x1000-0x1FFF：SPI 相关错误
+ *   - 0x2000-0x2FFF：显示相关错误
+ *   - 0x3000-0x3FFF：网络相关错误
+ *   - 0x4000-0x4FFF：存储相关错误
+ *   - 0x5000-0x5FFF：配网相关错误
+ *   - 0x6000-0x6FFF：应用相关错误
+ *
+ * 使用示例：
+ * @code
+ *   ea_err_t err = some_function();
+ *   if (err != EA_OK) {
+ *       ESP_LOGE(TAG, "Error: %s", ea_err_to_str(err));
+ *   }
+ * @endcode
+ */
+
 #ifndef EA_ERR_H
 #define EA_ERR_H
 
 #include <stdint.h>
 
+/**
+ * @brief 错误码类型定义
+ *
+ * 使用 uint32_t 作为底层类型，便于扩展和调试。
+ */
 typedef uint32_t ea_err_t;
 
-#define EA_OK             ((ea_err_t)0)
-#define EA_ERR_GENERIC         ((ea_err_t)1)
-#define EA_ERR_NO_MEM          ((ea_err_t)2)
-#define EA_ERR_TIMEOUT         ((ea_err_t)3)
-#define EA_ERR_INVALID         ((ea_err_t)4)
-#define EA_ERR_NOT_FOUND       ((ea_err_t)5)
-#define EA_ERR_BUSY            ((ea_err_t)6)
-#define EA_ERR_STATE            ((ea_err_t)7)
-#define EA_ERR_NOT_INITIALIZED  ((ea_err_t)8)
-#define EA_ERR_NOT_SUPPORTED   ((ea_err_t)9)
-#define EA_ERR_INVALID_STATE   ((ea_err_t)10)
+/* ==================== 通用错误码 (0-999) ==================== */
 
-#define EA_ERR_SPI_BASE   ((ea_err_t)0x1000)
-#define EA_ERR_SPI_LOCKED (EA_ERR_SPI_BASE + 1)
-#define EA_ERR_SPI_TIMEOUT (EA_ERR_SPI_BASE + 2)
-#define EA_ERR_SPI_INIT_FAILED (EA_ERR_SPI_BASE + 3)
+#define EA_OK             ((ea_err_t)0)  /**< 操作成功 */
+#define EA_ERR_GENERIC    ((ea_err_t)1)  /**< 通用错误，无具体分类 */
+#define EA_ERR_NO_MEM     ((ea_err_t)2)  /**< 内存不足 */
+#define EA_ERR_TIMEOUT    ((ea_err_t)3)  /**< 操作超时 */
+#define EA_ERR_INVALID    ((ea_err_t)4)  /**< 参数无效 */
+#define EA_ERR_NOT_FOUND  ((ea_err_t)5)  /**< 资源未找到 */
+#define EA_ERR_BUSY       ((ea_err_t)6)  /**< 资源忙 */
+#define EA_ERR_STATE      ((ea_err_t)7)  /**< 状态错误 */
+#define EA_ERR_NOT_INITIALIZED ((ea_err_t)8)  /**< 未初始化 */
+#define EA_ERR_NOT_SUPPORTED   ((ea_err_t)9)  /**< 不支持的操作 */
+#define EA_ERR_INVALID_STATE   ((ea_err_t)10) /**< 状态无效 */
 
-#define EA_ERR_DISPLAY_BASE   ((ea_err_t)0x2000)
-#define EA_ERR_DISPLAY_INIT  (EA_ERR_DISPLAY_BASE + 1)
-#define EA_ERR_DISPLAY_PARAM (EA_ERR_DISPLAY_BASE + 2)
-#define EA_ERR_DISPLAY_HW    (EA_ERR_DISPLAY_BASE + 3)
-#define EA_ERR_DISPLAY_BUSY  (EA_ERR_DISPLAY_BASE + 4)
-#define EA_ERR_DISP_IO_FAILED (EA_ERR_DISPLAY_BASE + 5)
+/* ==================== SPI 相关错误码 (0x1000-0x1FFF) ==================== */
 
-#define EA_ERR_NET_BASE       ((ea_err_t)0x3000)
-#define EA_ERR_NET_LINK_DOWN  (EA_ERR_NET_BASE + 1)
-#define EA_ERR_NET_CONNECT    (EA_ERR_NET_BASE + 2)
-#define EA_ERR_NET_TIMEOUT    (EA_ERR_NET_BASE + 3)
-#define EA_ERR_NET_PARSE      (EA_ERR_NET_BASE + 4)
-#define EA_ERR_NET_NO_TASK    (EA_ERR_NET_BASE + 5)
-#define EA_ERR_NET_SERVER     (EA_ERR_NET_BASE + 6)
+#define EA_ERR_SPI_BASE        ((ea_err_t)0x1000)  /**< SPI 错误码基址 */
+#define EA_ERR_SPI_LOCKED      (EA_ERR_SPI_BASE + 1)  /**< SPI 总线被锁定 */
+#define EA_ERR_SPI_TIMEOUT     (EA_ERR_SPI_BASE + 2)  /**< SPI 操作超时 */
+#define EA_ERR_SPI_INIT_FAILED (EA_ERR_SPI_BASE + 3)  /**< SPI 初始化失败 */
 
-#define EA_ERR_STORAGE_BASE   ((ea_err_t)0x4000)
-#define EA_ERR_STORAGE_INIT   (EA_ERR_STORAGE_BASE + 1)
-#define EA_ERR_STORAGE_READ   (EA_ERR_STORAGE_BASE + 2)
-#define EA_ERR_STORAGE_WRITE  (EA_ERR_STORAGE_BASE + 3)
+/* ==================== 显示相关错误码 (0x2000-0x2FFF) ==================== */
 
-#define EA_ERR_PROV_BASE      ((ea_err_t)0x5000)
-#define EA_ERR_PROV_WIFI     (EA_ERR_PROV_BASE + 1)
-#define EA_ERR_PROV_HTTP      (EA_ERR_PROV_BASE + 2)
+#define EA_ERR_DISPLAY_BASE    ((ea_err_t)0x2000)  /**< 显示错误码基址 */
+#define EA_ERR_DISPLAY_INIT    (EA_ERR_DISPLAY_BASE + 1)  /**< 显示初始化失败 */
+#define EA_ERR_DISPLAY_PARAM   (EA_ERR_DISPLAY_BASE + 2)  /**< 显示参数错误 */
+#define EA_ERR_DISPLAY_HW      (EA_ERR_DISPLAY_BASE + 3)  /**< 显示硬件错误 */
+#define EA_ERR_DISPLAY_BUSY    (EA_ERR_DISPLAY_BASE + 4)  /**< 显示忙 */
+#define EA_ERR_DISP_IO_FAILED  (EA_ERR_DISPLAY_BASE + 5)  /**< 显示 I/O 失败 */
 
-#define EA_ERR_APP_BASE       ((ea_err_t)0x6000)
-#define EA_ERR_APP_INIT      (EA_ERR_APP_BASE + 1)
+/* ==================== 网络相关错误码 (0x3000-0x3FFF) ==================== */
 
+#define EA_ERR_NET_BASE        ((ea_err_t)0x3000)  /**< 网络错误码基址 */
+#define EA_ERR_NET_LINK_DOWN   (EA_ERR_NET_BASE + 1)  /**< 网络链路断开 */
+#define EA_ERR_NET_CONNECT     (EA_ERR_NET_BASE + 2)  /**< 网络连接失败 */
+#define EA_ERR_NET_TIMEOUT     (EA_ERR_NET_BASE + 3)  /**< 网络超时 */
+#define EA_ERR_NET_PARSE       (EA_ERR_NET_BASE + 4)  /**< 数据解析失败 */
+#define EA_ERR_NET_NO_TASK     (EA_ERR_NET_BASE + 5)  /**< 无可用任务 */
+#define EA_ERR_NET_SERVER      (EA_ERR_NET_BASE + 6)  /**< 服务器错误 */
+
+/* ==================== 存储相关错误码 (0x4000-0x4FFF) ==================== */
+
+#define EA_ERR_STORAGE_BASE    ((ea_err_t)0x4000)  /**< 存储错误码基址 */
+#define EA_ERR_STORAGE_INIT    (EA_ERR_STORAGE_BASE + 1)  /**< 存储初始化失败 */
+#define EA_ERR_STORAGE_READ    (EA_ERR_STORAGE_BASE + 2)  /**< 存储读取失败 */
+#define EA_ERR_STORAGE_WRITE   (EA_ERR_STORAGE_BASE + 3)  /**< 存储写入失败 */
+
+/* ==================== 配网相关错误码 (0x5000-0x5FFF) ==================== */
+
+#define EA_ERR_PROV_BASE       ((ea_err_t)0x5000)  /**< 配网错误码基址 */
+#define EA_ERR_PROV_WIFI       (EA_ERR_PROV_BASE + 1)  /**< WiFi 错误 */
+#define EA_ERR_PROV_HTTP       (EA_ERR_PROV_BASE + 2)  /**< HTTP 错误 */
+
+/* ==================== 应用相关错误码 (0x6000-0x6FFF) ==================== */
+
+#define EA_ERR_APP_BASE        ((ea_err_t)0x6000)  /**< 应用错误码基址 */
+#define EA_ERR_APP_INIT        (EA_ERR_APP_BASE + 1)  /**< 应用初始化失败 */
+
+/**
+ * @brief 将错误码转换为可读字符串
+ *
+ * @param err 错误码
+ *
+ * @return 错误码对应的字符串描述
+ *
+ * 使用示例：
+ * @code
+ *   ESP_LOGE(TAG, "Error: %s", ea_err_to_str(err));
+ * @endcode
+ */
 const char *ea_err_to_str(ea_err_t err);
 
 #endif

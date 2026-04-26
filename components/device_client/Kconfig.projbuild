@@ -1,0 +1,38 @@
+menu "设备客户端配置"
+
+config EA_API_BASE_URL
+    string "服务端 API 基础地址"
+    default "http://10.7.1.172:8080"
+    help
+        设备注册、心跳、任务下载等接口的基础地址。
+        仅包含协议、主机与端口，不包含具体接口路径。
+
+config EA_DEVICE_MODEL
+    string "设备型号"
+    default "ESP32-S3"
+    help
+        注册接口上报的设备型号字段。
+        用于服务端区分不同硬件型号。
+
+config EA_FIRMWARE_VERSION
+    string "固件版本号"
+    default "v1.0.0"
+    help
+        注册接口上报的固件版本字段。
+        建议与发布版本保持一致，便于后端统计与灰度。
+
+config EA_REGISTER_RETRY_MS
+    int "未配对重试间隔（毫秒）"
+    default 5000
+    range 1000 60000
+    help
+        设备处于未绑定状态时，请求注册/校验状态的重试间隔。
+
+config EA_HEARTBEAT_INTERVAL_MS
+    int "已配对心跳间隔（毫秒）"
+    default 3000
+    range 1000 60000
+    help
+        设备已绑定后向服务端发送心跳的时间间隔。
+
+endmenu

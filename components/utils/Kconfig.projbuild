@@ -1,0 +1,22 @@
+menu "通用工具配置"
+
+config EA_LOG_LEVEL
+    int "默认日志级别"
+    default 3
+    range 0 5
+    help
+        日志级别映射：0=NONE，1=ERROR，2=WARN，3=INFO，4=DEBUG，5=VERBOSE。
+
+config EA_LOG_TAG_ENABLE
+    bool "启用日志 Tag 前缀"
+    default y
+    help
+        开启后日志会带模块 Tag，便于定位来源。
+
+config EA_CRC32_USE_HW
+    bool "启用硬件 CRC32 加速"
+    default n
+    help
+        若芯片平台支持 CRC 外设，可开启此选项降低 CRC 计算开销。
+
+endmenu

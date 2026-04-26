@@ -1,0 +1,33 @@
+menu "配网组件配置"
+
+config EA_PROV_AP_SSID
+    string "配网热点 SSID"
+    default "ESP32_ALBUM_CONFIG"
+    help
+        设备进入配网模式时开启的热点名称。
+        手机或电脑连接该热点后访问 192.168.4.1 进行网络配置。
+
+config EA_PROV_AP_PASSWORD
+    string "配网热点密码"
+    default "12345678"
+    help
+        配网热点连接密码，建议至少 8 位。
+        如果现场调试需要开放热点，请同步评估安全风险。
+
+config EA_PROV_AP_CHANNEL
+    int "配网热点信道"
+    default 1
+    range 1 13
+    help
+        配网热点使用的 2.4GHz 信道。
+        建议根据现场干扰情况选择更稳定的信道。
+
+config EA_PROV_WEB_PORT
+    int "配网页面 HTTP 端口"
+    default 80
+    range 1 65535
+    help
+        配网 Web 服务器监听端口。
+        默认 80，用户访问地址可直接使用 http://192.168.4.1。
+
+endmenu

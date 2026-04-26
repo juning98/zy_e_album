@@ -29,29 +29,6 @@
 #define DISPLAY_TAG "display"
 
 /**
- * @brief 默认配置值
- */
-#ifndef CONFIG_EA_DISPLAY_WIDTH
-#define CONFIG_EA_DISPLAY_WIDTH 400
-#endif
-
-#ifndef CONFIG_EA_DISPLAY_HEIGHT
-#define CONFIG_EA_DISPLAY_HEIGHT 600
-#endif
-
-#ifndef CONFIG_EA_DISPLAY_QUEUE_DEPTH
-#define CONFIG_EA_DISPLAY_QUEUE_DEPTH 4
-#endif
-
-#ifndef CONFIG_EA_DISPLAY_TASK_STACK
-#define CONFIG_EA_DISPLAY_TASK_STACK 6144
-#endif
-
-#ifndef CONFIG_EA_DISPLAY_REFRESH_RETRY_MAX
-#define CONFIG_EA_DISPLAY_REFRESH_RETRY_MAX 3
-#endif
-
-/**
  * @brief 刷新请求类型
  */
 typedef enum {

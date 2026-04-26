@@ -40,14 +40,6 @@ static const char *TAG = "main";
 #define BUTTON_SHORT_PRESS_TIME_MS 50   /**< 短按消抖时间（毫秒），防止抖动误触 */
 #define BUTTON_POLL_INTERVAL_MS 50     /**< 按钮轮询间隔（毫秒） */
 
-#ifndef CONFIG_EA_REGISTER_RETRY_MS
-#define CONFIG_EA_REGISTER_RETRY_MS 5000
-#endif
-
-#ifndef CONFIG_EA_HEARTBEAT_INTERVAL_MS
-#define CONFIG_EA_HEARTBEAT_INTERVAL_MS 3000
-#endif
-
 #define DEVICE_EINK_REFRESH_INTERVAL_MS 20000
 #define DISPLAY_ANTI_BURN_INTERVAL_MS (4ULL * 60ULL * 60ULL * 1000ULL)
 

@@ -1,0 +1,105 @@
+menu "显示组件配置"
+
+    config EA_DISPLAY_WIDTH
+        int "屏幕逻辑宽度（像素）"
+        default 400
+        range 1 2000
+        help
+            显示模块使用的逻辑宽度。
+            需与实际面板尺寸和绘制坐标体系保持一致。
+
+    config EA_DISPLAY_HEIGHT
+        int "屏幕逻辑高度（像素）"
+        default 600
+        range 1 2000
+        help
+            显示模块使用的逻辑高度。
+            需与实际面板尺寸和绘制坐标体系保持一致。
+
+    config EA_DISPLAY_QUEUE_DEPTH
+        int "显示任务队列深度"
+        default 4
+        range 1 32
+        help
+            刷新请求队列可缓存的最大请求数。
+
+    config EA_DISPLAY_TASK_STACK
+        int "显示任务栈大小（字节）"
+        default 6144
+        range 2048 32768
+        help
+            display_task 任务栈大小。
+
+    config EA_DISPLAY_REFRESH_RETRY_MAX
+        int "刷新失败最大重试次数"
+        default 3
+        range 0 10
+        help
+            单次刷新失败后最多重试的次数。
+
+    menu "电子纸驱动参数"
+        config EA_EPD_SPI_FREQ_HZ
+            int "SPI 时钟频率（Hz）"
+            default 4000000
+            range 1000000 20000000
+            help
+                电子纸 SPI 通信时钟频率。
+
+        config EA_EPD_PIN_MOSI
+            int "MOSI 引脚 GPIO"
+            default 8
+            range 0 48
+            help
+                SPI MOSI 对应的 GPIO 编号。
+
+        config EA_EPD_PIN_SCLK
+            int "SCLK 引脚 GPIO"
+            default 9
+            range 0 48
+            help
+                SPI 时钟线对应的 GPIO 编号。
+
+        config EA_EPD_PIN_CS
+            int "CS 引脚 GPIO"
+            default 10
+            range 0 48
+            help
+                SPI 片选线对应的 GPIO 编号。
+
+        config EA_EPD_PIN_DC
+            int "DC 引脚 GPIO（数据/命令）"
+            default 11
+            range 0 48
+            help
+                电子纸 D/C 引脚对应的 GPIO 编号。
+
+        config EA_EPD_PIN_RST
+            int "RST 引脚 GPIO（硬件复位）"
+            default 12
+            range 0 48
+            help
+                电子纸复位引脚对应的 GPIO 编号。
+
+        config EA_EPD_PIN_BUSY
+            int "BUSY 引脚 GPIO"
+            default 13
+            range 0 48
+            help
+                电子纸忙状态检测引脚对应的 GPIO 编号。
+
+        config EA_EPD_BUSY_ACTIVE_LEVEL
+            int "BUSY 有效电平"
+            range 0 1
+            default 0
+            help
+                BUSY 有效电平：0 表示低电平忙碌，1 表示高电平忙碌。
+
+        config EA_EPD_BUSY_TIMEOUT_MS
+            int "BUSY 等待超时（毫秒）"
+            default 20000
+            range 1000 120000
+            help
+                等待 BUSY 释放的超时时间。
+    endmenu
+
+endmenu

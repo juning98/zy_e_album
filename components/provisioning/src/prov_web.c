@@ -1,3 +1,25 @@
+/**
+ * @file prov_web.c
+ * @brief WiFi 配网组件实现
+ *
+ * 本模块实现 WiFi 配网功能，包括：
+ *   - AP 模式：设备开启热点，用户连接后访问配网页面
+ *   - Web 服务器：提供配网页面和 API 接口
+ *   - STA 连接：使用用户配置连接目标 WiFi
+ *   - NVS 存储：持久化 WiFi 配置
+ *   - 状态回调：通知外部配网状态变化
+ *
+ * 配网流程：
+ *   1. 设备启动 AP 模式（SSID: ESP32_ALBUM_CONFIG）
+ *   2. 用户连接 AP，访问 http://192.168.4.1
+ *   3. 用户选择 WiFi 并输入密码
+ *   4. 设备切换到 STA 模式连接目标 WiFi
+ *   5. 连接成功后通知外部应用
+ *
+ * @see prov.h 公共接口
+ * @see prov_impl.h 内部接口
+ */
+
 #include "prov.h"
 #include "prov_impl.h"
 
@@ -20,56 +42,67 @@
 
 static const char *TAG = "prov";
 
-#ifndef CONFIG_EA_PROV_AP_SSID
-#define CONFIG_EA_PROV_AP_SSID "ESP32_ALBUM_CONFIG"
-#endif
+/* ==================== 事件组位定义 ==================== */
 
-#ifndef CONFIG_EA_PROV_AP_PASSWORD
-#define CONFIG_EA_PROV_AP_PASSWORD "12345678"
-#endif
-
-#ifndef CONFIG_EA_PROV_AP_CHANNEL
-#define CONFIG_EA_PROV_AP_CHANNEL 1
-#endif
-
-#ifndef CONFIG_EA_PROV_WEB_PORT
-#define CONFIG_EA_PROV_WEB_PORT 80
-#endif
-
+/** WiFi 连接成功事件位 */
 #define PROV_EVENT_GROUP_BIT_CONNECTED (1 << 0)
+
+/** WiFi 断开连接事件位 */
 #define PROV_EVENT_GROUP_BIT_DISCONNECTED (1 << 1)
 
+/* ==================== 任务配置 ==================== */
+
+/** Web 服务器任务栈大小 */
 #define PROV_WEB_SERVER_STACK_SIZE 8192
+
+/** WiFi 连接任务栈大小 */
 #define PROV_CONNECT_TASK_STACK_SIZE 8192
+
+/** WiFi 连接任务优先级 */
 #define PROV_CONNECT_TASK_PRIORITY 5
+
+/** WiFi 连接任务绑定核心 */
 #define PROV_CONNECT_TASK_CORE 0
+
+/** 配网轮询间隔（毫秒） */
 #define PROV_POLL_INTERVAL_MS 100
+
+/** WiFi 连接超时时间（毫秒） */
 #define PROV_WIFI_CONNECT_TIMEOUT_MS 10000
 
+/**
+ * @brief WiFi 重试状态枚举
+ */
 typedef enum {
-    PROV_WIFI_RETRY_STATE_IDLE = 0,
-    PROV_WIFI_RETRY_STATE_CONNECTING,
-    PROV_WIFI_RETRY_STATE_DONE,
+    PROV_WIFI_RETRY_STATE_IDLE = 0,      /**< 空闲 */
+    PROV_WIFI_RETRY_STATE_CONNECTING,    /**< 连接中 */
+    PROV_WIFI_RETRY_STATE_DONE,          /**< 已完成 */
 } prov_wifi_retry_state_t;
 
+/**
+ * @brief 配网上下文结构体
+ *
+ * 保存配网过程中的所有状态信息。
+ */
 typedef struct prov_ctx_t {
-    prov_state_t state;
-    prov_state_callback_t state_cb;
-    void *user_data;
-    EventGroupHandle_t event_group;
-    httpd_handle_t http_server;
-    esp_netif_t *ap_netif;
-    esp_netif_t *sta_netif;
-    char ssid[32];
-    char password[64];
-    bool config_received;
-    bool has_nvs_config;
-    int retry_count;
-    int retry_interval;
-    prov_wifi_retry_state_t retry_state;
-    bool auto_reconnect_enabled;
-    TaskHandle_t reconnect_task_handle;
+    prov_state_t state;                  /**< 当前状态 */
+    prov_state_callback_t state_cb;      /**< 状态变化回调 */
+    void *user_data;                     /**< 用户数据 */
+    EventGroupHandle_t event_group;      /**< 事件组 */
+    httpd_handle_t http_server;          /**< Web 服务器句柄 */
+    esp_netif_t *ap_netif;               /**< AP 网络接口 */
+    esp_netif_t *sta_netif;              /**< STA 网络接口 */
+    char ssid[32];                       /**< WiFi SSID */
+    char password[64];                   /**< WiFi 密码 */
+    bool config_received;                /**< 是否收到配置 */
+    bool has_nvs_config;                 /**< NVS 中是否有配置 */
+    int retry_count;                     /**< 重试次数 */
+    int retry_interval;                  /**< 重试间隔 */
+    prov_wifi_retry_state_t retry_state; /**< 重试状态 */
+    bool auto_reconnect_enabled;         /**< 是否启用自动重连 */
+    TaskHandle_t reconnect_task_handle;  /**< 重连任务句柄 */
 } prov_ctx_t;
+
 
 static prov_ctx_t *s_prov_ctx = NULL;
 

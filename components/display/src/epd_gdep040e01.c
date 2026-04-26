@@ -47,49 +47,6 @@
 #define EPD_DMA_CHUNK_BYTES (2048U)
 
 /**
- * @brief 默认引脚配置
- */
-#ifndef CONFIG_EA_EPD_PIN_MOSI
-#define CONFIG_EA_EPD_PIN_MOSI 8
-#endif
-
-#ifndef CONFIG_EA_EPD_PIN_SCLK
-#define CONFIG_EA_EPD_PIN_SCLK 9
-#endif
-
-#ifndef CONFIG_EA_EPD_PIN_CS
-#define CONFIG_EA_EPD_PIN_CS 10
-#endif
-
-#ifndef CONFIG_EA_EPD_PIN_DC
-#define CONFIG_EA_EPD_PIN_DC 11
-#endif
-
-#ifndef CONFIG_EA_EPD_PIN_RST
-#define CONFIG_EA_EPD_PIN_RST 12
-#endif
-
-#ifndef CONFIG_EA_EPD_PIN_BUSY
-#define CONFIG_EA_EPD_PIN_BUSY 13
-#endif
-
-#ifndef CONFIG_EA_EPD_SPI_FREQ_HZ
-#define CONFIG_EA_EPD_SPI_FREQ_HZ 4000000
-#endif
-
-#ifndef CONFIG_EA_EPD_BUSY_TIMEOUT_MS
-#define CONFIG_EA_EPD_BUSY_TIMEOUT_MS 60000
-#endif
-
-#ifndef CONFIG_EA_DISPLAY_WIDTH
-#define CONFIG_EA_DISPLAY_WIDTH 400
-#endif
-
-#ifndef CONFIG_EA_DISPLAY_HEIGHT
-#define CONFIG_EA_DISPLAY_HEIGHT 600
-#endif
-
-/**
  * @brief 驱动上下文
  */
 typedef struct {
@@ -190,7 +147,10 @@ static inline bool epd_is_busy(void)
  * @brief SPI 发送一个字节
  *
  * @param data 要发送的数据
+ *
+ * @note 此函数保留供调试和单字节传输场景使用
  */
+__attribute__((unused))
 static void epd_spi_send_byte(uint8_t data)
 {
     spi_transaction_t t = {
@@ -239,7 +199,10 @@ static void epd_write_data(uint8_t data)
  * @param len 数据长度
  *
  * @return 操作结果
+ *
+ * @note 此函数保留供后续性能优化使用
  */
+__attribute__((unused))
 static ea_err_t epd_write_data_buf_dma(const uint8_t *data, size_t len)
 {
     if (len == 0) {
