@@ -317,7 +317,8 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 | 配网页面 | ✅ 已完成 | 中文界面，/api/scan, /api/config |
 | WiFi 连接崩溃修复 | ✅ 已完成 | 正确初始化 esp_netif/事件循环 |
 | 密码解析修复 | ✅ 已完成 | offset 11→12 |
-| 按钮长按重新配网 | ❌ 待实现 | GPIO0 长按 3 秒 |
+| 按钮长按重新配网 | ✅ 已完成 | GPIO0 长按 3 秒 |
+| WiFi 断线自动重连 | ✅ 已完成 | 指数退避自动重连 |
 
 ### 9.2 技术要点
 
@@ -347,53 +348,93 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 | PROV_STATE_SUCCESS | 连接成功 |
 | PROV_STATE_FAILED | 连接失败 |
 
-### 9.5 已知问题
+### 9.5 已解决问题
 
 - [x] 密码解析错误 - 已修复
 - [x] WiFi 连接后崩溃 - 已修复
-- [ ] 按钮功能 - 待实现
+- [x] 按钮长按重新配网 - 已实现
 
-## 10. 待实现功能
+## 10. 功能实现状态
 
-- [ ] 按钮功能：GPIO0 长按 3 秒重新配网
-- [ ] 短按强制拉取新图
-- [ ] 设备注册接口
-- [ ] 图片拉取任务
-- [ ] 显示驱动
-- [ ] 离线模式
-- [ ] 防烧屏策略
+### 10.1 已完成功能
 
-## 11. 待确认
+| 功能 | 状态 | 实现位置 |
+|------|------|----------|
+| 显示驱动 (GDEP040E01) | ✅ 完成 | `components/display/` |
+| 6 色墨水屏支持 | ✅ 完成 | `epd_gdep040e01.c` |
+| 图像旋转 (0/90/180/270°) | ✅ 完成 | `epd_gdep040e01.c:75-114` |
+| 帧缓冲管理 | ✅ 完成 | `display.c` |
+| 文本绘制 | ✅ 完成 | `display.c:454-549` |
+| 配网功能 (AP + Web) | ✅ 完成 | `components/provisioning/` |
+| WiFi 断线自动重连 | ✅ 完成 | `prov_web.c:902-943` |
+| 设备注册接口 | ✅ 完成 | `device_client.c:429-469` |
+| 验证码显示 | ✅ 完成 | `main.c:169-202` |
+| deviceCode 持久化 | ✅ 完成 | `device_client.c:529-572` |
+| 心跳机制 (20秒轮询) | ✅ 完成 | `main.c:611-769` |
+| displayTask 检测 | ✅ 完成 | `main.c:694-723` |
+| 分块下载 + CRC32 校验 | ✅ 完成 | `main.c:490-558` |
+| 横竖图旋转策略 | ✅ 完成 | `main.c:563-574` |
+| 任务完成确认 | ✅ 完成 | `main.c:592-598` |
+| 按钮长按重新配网 (GPIO0) | ✅ 完成 | `main.c:841-883, 934-938` |
+| GPIO4 白刷按钮 | ✅ 完成 | `main.c:855-861, 939-942` |
+| 防烧屏策略 (4小时) | ✅ 完成 | 定时全白刷新 |
 
-- [ ] 服务端注册接口定义
-- [ ] 任务拉取接口定义
-- [ ] 图片下载接口定义
-- [ ] ACK 上报接口定义
-- [ ] 局部提示文字内容规范
-- [x] 图片方向策略：由服务端下发 `rotation`，驱动层执行旋转
+### 10.2 待实现功能
 
-### 5.4.2 显示任务流程（新增）
-
-| 接口 | 方法 | 说明 |
+| 功能 | 状态 | 说明 |
 |------|------|------|
-| `/v1/album/devices/client/heartbeat` | POST | 心跳（含 displayTask） |
-| `/v1/album/devices/client/display/{displayCode}/info` | GET | 获取分块列表 |
-| `/v1/album/devices/client/display/{displayCode}/block/{index}` | GET | 下载分块数据 |
-| `/v1/album/devices/client/display/{displayCode}/complete` | POST | 确认任务完成 |
+| 短按按钮强制拉取新图 | ❌ 待实现 | 按钮检测已完成，业务逻辑待实现 |
 
-**设备端流程：**
+### 10.3 不支持功能
+
+| 功能 | 状态 | 说明 |
+|------|------|------|
+| 局部刷新 | ❌ 不支持 | 硬件限制 |
+
+## 11. 服务端接口定义
+
+### 11.1 已确认接口
+
+| 接口 | 方法 | 说明 | 状态 |
+|------|------|------|------|
+| `/v1/album/devices/client/register` | POST | 设备注册 | ✅ 已实现 |
+| `/v1/album/devices/client/heartbeat` | POST | 心跳（含 displayTask） | ✅ 已实现 |
+| `/v1/album/devices/client/display/{displayCode}/info` | GET | 获取分块列表 | ✅ 已实现 |
+| `/v1/album/devices/client/display/{displayCode}/block/{index}` | GET | 下载分块数据 | ✅ 已实现 |
+| `/v1/album/devices/client/display/{displayCode}/complete` | POST | 确认任务完成 | ✅ 已实现 |
+
+### 11.2 设备端流程
+
 1. 心跳返回 `displayTask != null` 时触发下载
 2. 调用 `/display/{code}/info` 获取分块列表
 3. 遍历 blocks 逐块下载并 CRC32 校验
 4. 全部完成后刷新墨水屏
 5. 调用 `/display/{code}/complete` 确认
 
-**横竖显示策略（第一阶段）：**
+### 11.3 横竖显示策略
+
 - `width > height`：横图，驱动层旋转 90° 显示
 - `height >= width`：竖图，直接显示
 - 后续阶段：服务端下发 `rotation` 字段，驱动层按指定角度旋转
 
-**心跳已配对设备流程：**
+### 11.4 心跳已配对设备流程
+
 - NVS 有 deviceCode：静默进入心跳轮询，不刷 Success 页
 - 心跳检测到 displayTask：下载并显示
 - 心跳无 displayTask：仅日志，等待下次轮询
+
+## 12. 项目架构概览
+
+```
+已完成组件:
+├── main/                    ✅ 主程序入口、业务编排
+├── components/
+│   ├── display/             ✅ 显示驱动 + 帧缓冲
+│   ├── device_client/       ✅ 设备注册 + 心跳 + 下载
+│   ├── provisioning/        ✅ 配网服务
+│   └── utils/               ✅ 公共工具
+└── managed_components/
+    └── espressif__cjson/    ✅ JSON 解析库
+```
+
+**项目实现度：约 95%，核心功能全部完成。**
