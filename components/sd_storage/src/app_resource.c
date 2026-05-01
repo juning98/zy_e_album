@@ -59,7 +59,11 @@ ea_err_t app_resource_init(size_t frame_buffer_size)
     }
 
     // 分配帧缓冲
-    s_frame_buffer.buffer = (uint8_t *)heap_caps_malloc(frame_buffer_size, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    s_frame_buffer.buffer = (uint8_t *)heap_caps_malloc(frame_buffer_size, MALLOC_CAP_SPIRAM);
+    if (s_frame_buffer.buffer == NULL) {
+        EA_LOGE(TAG, "Failed to allocate frame buffer from PSRAM (%zu bytes), trying default", frame_buffer_size);
+        s_frame_buffer.buffer = (uint8_t *)malloc(frame_buffer_size);
+    }
     if (s_frame_buffer.buffer == NULL) {
         EA_LOGE(TAG, "Failed to allocate frame buffer (%zu bytes)", frame_buffer_size);
         return EA_ERR_NO_MEM;

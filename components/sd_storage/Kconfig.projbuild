@@ -26,35 +26,35 @@ endchoice
 
 config SD_STORAGE_SPI_MISO
     int "SPI MISO GPIO"
-    default 41
-    depends on SD_STORAGE_MODE_SPI
-    help
-        SPI 模式下 MISO 信号引脚。
-        已修订为 GPIO 41 以避开 PSRAM 冲突。
-
-config SD_STORAGE_SPI_MOSI
-    int "SPI MOSI GPIO"
-    default 39
-    depends on SD_STORAGE_MODE_SPI
-    help
-        SPI 模式下 MOSI 信号引脚。
-        已修订为 GPIO 39 以避开 PSRAM 冲突。
-
-config SD_STORAGE_SPI_CLK
-    int "SPI CLK GPIO"
     default 40
     depends on SD_STORAGE_MODE_SPI
     help
+        SPI 模式下 MISO 信号引脚。
+        默认 GPIO 40。
+
+config SD_STORAGE_SPI_MOSI
+    int "SPI MOSI GPIO"
+    default 38
+    depends on SD_STORAGE_MODE_SPI
+    help
+        SPI 模式下 MOSI 信号引脚。
+        默认 GPIO 38。
+
+config SD_STORAGE_SPI_CLK
+    int "SPI CLK GPIO"
+    default 39
+    depends on SD_STORAGE_MODE_SPI
+    help
         SPI 模式下时钟信号引脚。
-        已修订为 GPIO 40 以避开 PSRAM 冲突。
+        默认 GPIO 39。
 
 config SD_STORAGE_SPI_CS
     int "SPI CS GPIO"
-    default 42
+    default 1
     depends on SD_STORAGE_MODE_SPI
     help
         SPI 模式下片选信号引脚。
-        已修订为 GPIO 42 以避开 PSRAM 冲突。
+        默认 GPIO 1。
 
 config SD_STORAGE_MOUNT_POINT
     string "SD 卡挂载路径"

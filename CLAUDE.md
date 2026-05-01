@@ -378,12 +378,24 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 | 按钮长按重新配网 (GPIO0) | ✅ 完成 | `main.c:841-883, 934-938` |
 | GPIO4 白刷按钮 | ✅ 完成 | `main.c:855-861, 939-942` |
 | 防烧屏策略 (4小时) | ✅ 完成 | 定时全白刷新 |
+| TF 卡离线模式 - OFSM 状态机框架 | ✅ 完成 | `components/sd_storage/` |
+| TF 卡离线模式 - SD 卡驱动 (轮询式初始化) | ✅ 完成 | `sd_card.c` |
+| TF 卡离线模式 - 图片存储 (ELBP 格式+分块读取) | ✅ 完成 | `sd_image_store.c` |
+| TF 卡离线模式 - 播放列表管理 (JSON+NVS进度) | ✅ 完成 | `sd_playlist.c` |
+| TF 卡离线模式 - 资源保护 (帧缓冲锁+模式切换) | ✅ 完成 | `app_resource.c` |
+| TF 卡离线模式 - GPIO41 模式切换检测 | ✅ 完成 | `main.c` offline_mode_monitor_task |
+| TF 卡离线模式 - GPIO42 下一张按钮 | ✅ 完成 | `main.c` offline_next_button_task |
+| TF 卡离线模式 - 主流程集成 (启动/停止/模式切换) | ✅ 完成 | `main.c` offline_start/stop/monitor |
+| TF 卡离线模式 - 画面显示 (状态机驱动+帧缓冲) | ✅ 完成 | `ofsm_states.c` handle_display_state |
+| TF 卡离线模式 - 错误提示界面 | ✅ 完成 | `ofsm_states.c` display_error_screen |
+| TF 卡离线模式 - PSRAM 帧缓冲分配 | ✅ 完成 | `app_resource.c` MALLOC_CAP_SPIRAM |
 
 ### 10.2 待实现功能
 
 | 功能 | 状态 | 说明 |
 |------|------|------|
 | 短按按钮强制拉取新图 | ❌ 待实现 | 按钮检测已完成，业务逻辑待实现 |
+| 运行时在线↔离线热切换 | ⚠️ 需验证 | 框架已搭建，实际切换流程待测试 |
 
 ### 10.3 不支持功能
 
@@ -427,14 +439,15 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 
 ```
 已完成组件:
-├── main/                    ✅ 主程序入口、业务编排
+├── main/                    ✅ 主程序入口、业务编排、在线/离线模式切换
 ├── components/
 │   ├── display/             ✅ 显示驱动 + 帧缓冲
 │   ├── device_client/       ✅ 设备注册 + 心跳 + 下载
 │   ├── provisioning/        ✅ 配网服务
+│   ├── sd_storage/          ✅ TF 卡离线模式 (OFSM+SD驱动+播放列表+资源保护)
 │   └── utils/               ✅ 公共工具
 └── managed_components/
     └── espressif__cjson/    ✅ JSON 解析库
 ```
 
-**项目实现度：约 95%，核心功能全部完成。**
+**项目实现度：约 98%，核心功能全部完成，离线模式框架已接入主流程。**

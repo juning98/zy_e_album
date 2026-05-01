@@ -18,6 +18,11 @@
 #include "device_client.h"
 #include "ea_crc32.h"
 #include "esp_heap_caps.h"
+#if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
+#include "ofsm.h"
+#include "ofsm_states.h"
+#include "app_resource.h"
+#endif
 
 static const char *TAG = "main";
 
@@ -50,6 +55,13 @@ static const char *TAG = "main";
 #define ALBUM_NVS_NAMESPACE "album"
 #define ALBUM_NVS_KEY_LAST_DISPLAY "last_disp_code"
 
+#if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
+#define OFFLINE_MODE_GPIO GPIO_NUM_41
+#define OFFLINE_NEXT_GPIO GPIO_NUM_42
+#define OFFLINE_GPIO_POLL_INTERVAL_MS 100
+#define OFFLINE_MODE_SWITCH_TIMEOUT_MS 3000
+#endif
+
 static void album_app_task(void *pvParameters);
 static void button_task(void *pvParameters);
 
@@ -57,6 +69,15 @@ static void device_register_task(void *pvParameters);
 
 static void save_last_display_code(const char *display_code);
 static bool load_last_display_code(char *out_display_code, size_t out_len);
+
+#if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
+static void offline_gpio_init(void);
+static bool offline_mode_is_enabled(void);
+static void offline_start(void);
+static void offline_stop(void);
+static void offline_mode_monitor_task(void *pvParameters);
+static void offline_next_button_task(void *pvParameters);
+#endif
 
 /**
  * @brief 按钮事件类型
@@ -78,9 +99,17 @@ static volatile button_event_t s_button_event = BUTTON_EVENT_NONE;
  * @brief 注册任务运行标志，避免重复创建
  */
 static bool s_device_register_task_started = false;
+static TaskHandle_t s_device_register_task_handle = NULL;
 static int64_t s_last_whitening_ms = 0;
 #if (ENABLE_TEMP_COLOR_BLOCKS_SCREEN == 1)
 static bool s_temp_color_blocks_shown = false;
+#endif
+
+#if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
+static TaskHandle_t s_offline_mode_task_handle = NULL;
+static TaskHandle_t s_offline_next_task_handle = NULL;
+static TaskHandle_t s_offline_monitor_task_handle = NULL;
+static bool s_offline_running = false;
 #endif
 
 /**
@@ -314,6 +343,234 @@ static void display_force_white_refresh(void)
     s_last_whitening_ms = esp_timer_get_time() / 1000;
     ESP_LOGI(TAG, "Force white refresh completed");
 }
+
+#if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
+/**
+ * @brief 初始化离线模式 GPIO
+ *
+ * GPIO41: 模式切换开关（高=离线）
+ * GPIO42: 下一张按钮（低电平触发）
+ */
+static void offline_gpio_init(void)
+{
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << OFFLINE_MODE_GPIO) | (1ULL << OFFLINE_NEXT_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io_conf);
+
+    ESP_LOGI(TAG, "Offline GPIO initialized: GPIO%d (mode), GPIO%d (next)",
+             OFFLINE_MODE_GPIO, OFFLINE_NEXT_GPIO);
+}
+
+/**
+ * @brief 检测是否处于离线模式
+ */
+static bool offline_mode_is_enabled(void)
+{
+    return gpio_get_level(OFFLINE_MODE_GPIO) == 1;
+}
+
+/**
+ * @brief 离线模式状态切换回调
+ */
+static void offline_mode_switch_cb(app_mode_t new_mode, void *user_data)
+{
+    (void)user_data;
+    ESP_LOGI(TAG, "Offline mode switch completed: %s", app_mode_to_str(new_mode));
+}
+
+#if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
+/**
+ * @brief OFSM 状态转换回调，调用状态处理函数
+ */
+static void ofsm_transition_cb(ofsm_state_t old_state,
+                                 ofsm_state_t new_state,
+                                 ofsm_event_t event,
+                                 void *user_data)
+{
+    (void)user_data;
+    ofsm_state_handler(new_state, old_state, event);
+}
+#endif
+
+/**
+ * @brief 离线模式任务
+ */
+static void offline_mode_task(void *pvParameters)
+{
+    (void)pvParameters;
+
+    ofsm_states_ctx_t states_ctx = {
+        .play_interval_ms = DEFAULT_PLAY_INTERVAL_MS,
+        .current_width = 0,
+        .current_height = 0,
+        .current_rotation = 0,
+        .last_error = OFSM_ERROR_NONE,
+        .sd_inserted = false,
+    };
+
+    ea_err_t err = ofsm_states_init(&states_ctx);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "ofsm_states_init failed: %d", err);
+        s_offline_running = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    err = app_resource_init((size_t)CONFIG_EA_DISPLAY_WIDTH * CONFIG_EA_DISPLAY_HEIGHT);
+    if (err != EA_OK && err != EA_ERR_STATE) {
+        ESP_LOGE(TAG, "app_resource_init failed: %d", err);
+        ofsm_states_deinit();
+        s_offline_running = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    err = ofsm_init(NULL, ofsm_transition_cb, NULL);
+    if (err != EA_OK && err != EA_ERR_STATE) {
+        ESP_LOGE(TAG, "ofsm_init failed: %d", err);
+        ofsm_states_deinit();
+        s_offline_running = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    err = ofsm_start();
+    if (err != EA_OK && err != EA_ERR_STATE) {
+        ESP_LOGE(TAG, "ofsm_start failed: %d", err);
+        ofsm_states_deinit();
+        s_offline_running = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    s_offline_running = true;
+    ESP_LOGI(TAG, "Offline mode started");
+
+    while (s_offline_running) {
+        process_pending_mode_switch();
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    ofsm_stop();
+    ofsm_states_deinit();
+    app_resource_deinit();
+
+    ESP_LOGI(TAG, "Offline mode stopped");
+    vTaskDelete(NULL);
+}
+
+/**
+ * @brief 启动离线模式
+ */
+static void offline_start(void)
+{
+    if (s_offline_mode_task_handle != NULL) {
+        return;
+    }
+
+    BaseType_t ret = xTaskCreatePinnedToCore(
+        offline_mode_task,
+        "offline",
+        4096,
+        NULL,
+        5,
+        &s_offline_mode_task_handle,
+        1
+    );
+
+    if (ret != pdPASS) {
+        s_offline_mode_task_handle = NULL;
+        ESP_LOGE(TAG, "Failed to create offline mode task");
+        return;
+    }
+}
+
+/**
+ * @brief 停止离线模式
+ */
+static void offline_stop(void)
+{
+    if (s_offline_mode_task_handle == NULL) {
+        return;
+    }
+
+    s_offline_running = false;
+    vTaskDelay(pdMS_TO_TICKS(100));
+    s_offline_mode_task_handle = NULL;
+}
+
+/**
+ * @brief 离线模式切换监控任务
+ */
+static void offline_mode_monitor_task(void *pvParameters)
+{
+    prov_ctx_t *prov = (prov_ctx_t *)pvParameters;
+    bool last_offline = offline_mode_is_enabled();
+
+    ESP_LOGI(TAG, "Offline mode monitor started, initial=%s", last_offline ? "OFFLINE" : "ONLINE");
+
+    if (last_offline) {
+        if (prov != NULL) {
+            prov_stop(prov);
+        }
+        (void)request_mode_switch(APP_MODE_OFFLINE, offline_mode_switch_cb, NULL);
+        offline_start();
+    }
+
+    while (1) {
+        bool current_offline = offline_mode_is_enabled();
+
+        if (current_offline != last_offline) {
+            ESP_LOGI(TAG, "Offline mode switch detected: %s", current_offline ? "OFFLINE" : "ONLINE");
+
+            if (current_offline) {
+                if (prov != NULL) {
+                    prov_stop(prov);
+                }
+                (void)request_mode_switch(APP_MODE_OFFLINE, offline_mode_switch_cb, NULL);
+                offline_start();
+            } else {
+                (void)request_mode_switch(APP_MODE_ONLINE, offline_mode_switch_cb, NULL);
+                offline_stop();
+                if (prov != NULL) {
+                    prov_start(prov);
+                }
+            }
+
+            last_offline = current_offline;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(OFFLINE_GPIO_POLL_INTERVAL_MS));
+    }
+}
+
+/**
+ * @brief 离线模式下一张按钮任务
+ */
+static void offline_next_button_task(void *pvParameters)
+{
+    (void)pvParameters;
+    bool last_level = true;
+
+    ESP_LOGI(TAG, "Offline next button task started");
+
+    while (1) {
+        bool current_level = gpio_get_level(OFFLINE_NEXT_GPIO) == 0;
+
+        if (current_level && !last_level) {
+            (void)ofsm_send_event(OFSM_EVENT_BUTTON_NEXT, 0);
+        }
+
+        last_level = current_level;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+#endif
 
 #if (ENABLE_TEMP_COLOR_BLOCKS_SCREEN == 1)
 /**
@@ -793,18 +1050,20 @@ static void prov_state_cb(prov_state_t state, void *user_data)
                 16384,
                 NULL,
                 4,
-                NULL,
+                &s_device_register_task_handle,
                 1
             );
         }
     } else if (state == PROV_STATE_FAILED) {
         ESP_LOGW(TAG, "WiFi connection failed, waiting for reconfiguration...");
         s_device_register_task_started = false;
+        s_device_register_task_handle = NULL;
         display_provisioning_info();
     } else if (state == PROV_STATE_CONFIG_RECEIVED) {
         ESP_LOGI(TAG, "WiFi config received, connecting...");
     } else if (state == PROV_STATE_WAITING) {
         s_device_register_task_started = false;
+        s_device_register_task_handle = NULL;
         display_provisioning_info();
     }
 }
@@ -889,6 +1148,10 @@ void app_main(void)
 
     ESP_ERROR_CHECK(nvs_flash_init());
 
+#if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
+    offline_gpio_init();
+#endif
+
     prov_ctx_t *prov = prov_init();
     if (prov == NULL) {
         ESP_LOGE(TAG, "Failed to init provisioning");
@@ -908,6 +1171,28 @@ void app_main(void)
         NULL,
         BUTTON_TASK_CORE
     );
+
+#if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
+    xTaskCreatePinnedToCore(
+        offline_mode_monitor_task,
+        "offline_mon",
+        4096,
+        prov,
+        4,
+        &s_offline_monitor_task_handle,
+        1
+    );
+
+    xTaskCreatePinnedToCore(
+        offline_next_button_task,
+        "offline_next",
+        3072,
+        NULL,
+        4,
+        &s_offline_next_task_handle,
+        1
+    );
+#endif
 
     xTaskCreatePinnedToCore(
         album_app_task,
@@ -931,6 +1216,15 @@ void app_main(void)
  */
 static void handle_button_event(prov_ctx_t *prov)
 {
+#if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
+    if (app_resource_get_mode() == APP_MODE_OFFLINE) {
+        if (s_button_event == BUTTON_EVENT_LONG_PRESS) {
+            s_button_event = BUTTON_EVENT_NONE;
+            return;
+        }
+    }
+#endif
+
     if (s_button_event == BUTTON_EVENT_LONG_PRESS) {
         s_button_event = BUTTON_EVENT_NONE;
         ESP_LOGI(TAG, "=== Button: Long press detected - starting provisioning ===");
@@ -957,6 +1251,21 @@ static void album_app_task(void *pvParameters)
     prov_ctx_t *prov = (prov_ctx_t *)pvParameters;
 
     ESP_LOGI(TAG, "Starting album application task");
+
+#if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
+    if (offline_mode_is_enabled()) {
+        ESP_LOGI(TAG, "Offline mode detected at startup");
+        if (prov != NULL) {
+            prov_stop(prov);
+        }
+        (void)request_mode_switch(APP_MODE_OFFLINE, offline_mode_switch_cb, NULL);
+        offline_start();
+
+        while (1) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+#endif
 
     ESP_LOGI(TAG, "");
     ESP_LOGI(TAG, "=== Starting provisioning ===");

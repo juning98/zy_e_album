@@ -24,17 +24,17 @@
 /** 模块日志标签 */
 static const char *TAG = "SD_CARD";
 
-/** 默认 SPI MOSI 引脚（避开 PSRAM） */
-#define DEFAULT_SPI_MOSI 39
+/** 默认 SPI MOSI 引脚 */
+#define DEFAULT_SPI_MOSI 38
 
-/** 默认 SPI MISO 引脚（避开 PSRAM） */
-#define DEFAULT_SPI_MISO 41
+/** 默认 SPI MISO 引脚 */
+#define DEFAULT_SPI_MISO 40
 
-/** 默认 SPI CLK 引脚（避开 PSRAM） */
-#define DEFAULT_SPI_CLK 40
+/** 默认 SPI CLK 引脚 */
+#define DEFAULT_SPI_CLK 39
 
-/** 默认 SPI CS 引脚（避开 PSRAM） */
-#define DEFAULT_SPI_CS 42
+/** 默认 SPI CS 引脚 */
+#define DEFAULT_SPI_CS 1
 
 /** 默认挂载点 */
 #define DEFAULT_MOUNT_POINT "/sdcard"
@@ -336,16 +336,6 @@ static ea_err_t do_mount(void)
     // 配置 SDMMC 主机
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
     host.slot = SD_SPI_HOST;
-
-    // 配置 SPI 总线
-    spi_bus_config_t bus_cfg = {
-        .mosi_io_num = s_config.spi_mosi,
-        .miso_io_num = s_config.spi_miso,
-        .sclk_io_num = s_config.spi_clk,
-        .quadwp_io_num = -1,
-        .quadhd_io_num = -1,
-        .max_transfer_sz = 4096,
-    };
 
     // 配置 FAT 挂载
     esp_vfs_fat_sdmmc_mount_config_t mount_config = {

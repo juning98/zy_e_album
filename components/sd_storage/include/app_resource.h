@@ -225,6 +225,13 @@ const offline_resource_t *app_resource_get_offline_resource(void);
  */
 const char *app_mode_to_str(app_mode_t mode);
 
+/**
+ * @brief 处理待处理的模式切换
+ *
+ * 在安全切换点调用，完成之前被延迟的模式切换。
+ */
+void process_pending_mode_switch(void);
+
 #ifdef __cplusplus
 }
 #endif

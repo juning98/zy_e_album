@@ -11,11 +11,11 @@
  *   - 状态跟踪：通过状态枚举跟踪当前初始化进度
  *   - 错误恢复：初始化失败后可重新尝试
  *
- * GPIO 配置（SPI3_HOST，避开 PSRAM 冲突）：
- *   - MOSI: GPIO 39
- *   - SCLK: GPIO 40
- *   - MISO: GPIO 41
- *   - CS:   GPIO 42
+ * GPIO 配置（SPI3_HOST）：
+ *   - MOSI: GPIO 38
+ *   - SCLK: GPIO 39
+ *   - MISO: GPIO 40
+ *   - CS:   GPIO 1
  *
  * @note 使用 SPI 模式通信，兼容性好
  *
