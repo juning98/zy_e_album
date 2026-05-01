@@ -303,10 +303,7 @@ ea_err_t display_refresh_sync(const display_frame_desc_t *frame, uint32_t timeou
 
     s_refreshing = false;
 
-    if (rc == EA_OK) {
-        s_metrics.success_count++;
-    } else {
-        s_metrics.fail_count++;
+    if (rc != EA_OK) {
         (void)s_driver.recover();
     }
 

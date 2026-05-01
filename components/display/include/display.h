@@ -9,7 +9,7 @@
  *   - 驱动抽象：display_driver_t 屏蔽具体硬件差异
  *   - SPI 仲裁：多设备共享 SPI 总线时需通过 ea_spi_arbiter 协调
  *
- * @note 本组件支持 GDEP040E01 6色电子墨水屏 (600x400)
+ * @note 本组件支持 GDEP040E01 6色电子墨水屏 (400x600 逻辑坐标)
  *
  * @see epd_gdep040e01.h
  */

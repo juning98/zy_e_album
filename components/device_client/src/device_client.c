@@ -742,6 +742,7 @@ ea_err_t device_client_fetch_display_info(const char *display_code,
     /* 解析分块列表 */
     cJSON *blocks = cJSON_GetObjectItem(data, "blocks");
     if (cJSON_IsArray(blocks)) {
+        bool block_seen[64] = {0};
         int arr_count = cJSON_GetArraySize(blocks);
 
         /* 检查分块数量一致性 */
@@ -756,23 +757,51 @@ ea_err_t device_client_fetch_display_info(const char *display_code,
             count = 64;
         }
 
-        out_task->block_count = count;
-
         /* 解析每个分块信息 */
         for (int i = 0; i < count; i++) {
             cJSON *blk = cJSON_GetArrayItem(blocks, i);
-            if (cJSON_IsObject(blk)) {
-                cJSON *bi = cJSON_GetObjectItem(blk, "blockIndex");
-                cJSON *off = cJSON_GetObjectItem(blk, "offset");
-                cJSON *len = cJSON_GetObjectItem(blk, "length");
-                cJSON *crc = cJSON_GetObjectItem(blk, "crc32");
+            if (!cJSON_IsObject(blk)) {
+                continue;
+            }
 
-                out_task->blocks[i].block_index = cJSON_IsNumber(bi) ? bi->valueint : i;
-                if (cJSON_IsNumber(off)) out_task->blocks[i].offset = off->valueint;
-                if (cJSON_IsNumber(len)) out_task->blocks[i].length = len->valueint;
-                if (cJSON_IsNumber(crc)) out_task->blocks[i].crc32 = (uint32_t)crc->valuedouble;
+            cJSON *bi = cJSON_GetObjectItem(blk, "blockIndex");
+            cJSON *off = cJSON_GetObjectItem(blk, "offset");
+            cJSON *len = cJSON_GetObjectItem(blk, "length");
+            cJSON *crc = cJSON_GetObjectItem(blk, "crc32");
+
+            int block_idx = cJSON_IsNumber(bi) ? bi->valueint : i;
+            if (block_idx < 0 || block_idx >= 64) {
+                EA_LOGW(TAG, "Invalid blockIndex=%d, ignoring block", block_idx);
+                continue;
+            }
+
+            if (block_seen[block_idx]) {
+                EA_LOGW(TAG, "Duplicate blockIndex=%d, ignoring block", block_idx);
+                continue;
+            }
+            block_seen[block_idx] = true;
+
+            out_task->blocks[block_idx].block_index = block_idx;
+            if (cJSON_IsNumber(off)) out_task->blocks[block_idx].offset = off->valueint;
+            if (cJSON_IsNumber(len)) out_task->blocks[block_idx].length = len->valueint;
+            if (cJSON_IsNumber(crc)) out_task->blocks[block_idx].crc32 = (uint32_t)crc->valuedouble;
+        }
+
+        int expected_blocks = out_task->block_count > 0 ? out_task->block_count : count;
+        if (expected_blocks > 64) {
+            expected_blocks = 64;
+        }
+        out_task->block_count = expected_blocks;
+
+        for (int i = 0; i < out_task->block_count; i++) {
+            if (!block_seen[i] || out_task->blocks[i].length <= 0) {
+                EA_LOGE(TAG, "Missing block entry at index=%d", i);
+                cJSON_Delete(root);
+                return EA_ERR_NET_PARSE;
             }
         }
+    } else {
+        EA_LOGW(TAG, "Display info missing blocks array, using blockCount only");
     }
 
     cJSON_Delete(root);

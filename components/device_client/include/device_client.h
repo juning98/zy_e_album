@@ -16,41 +16,38 @@ extern "C" {
 #endif
 
 /**
- * @brief 设备注册状态信息
- */
-/**
  * @brief 显示任务分块信息
  */
 typedef struct {
     int block_index;            /**< 块索引 */
     int offset;                 /**< 数据偏移量（字节） */
     int length;                 /**< 块长度（字节） */
-    uint32_t crc32;            /**< CRC32校验值 */
+    uint32_t crc32;             /**< CRC32 校验值 */
 } display_block_info_t;
 
 /**
  * @brief 显示任务信息
  */
 typedef struct {
-    char display_code[32];     /**< 显示任务编码 */
+    char display_code[32];      /**< 显示任务编码 */
     char attachment_code[32];   /**< 附件编码 */
-    int width;                 /**< 图片宽度（像素） */
-    int height;                /**< 图片高度（像素） */
-    int block_size;            /**< 分块大小（字节） */
-    int block_count;           /**< 总分块数 */
+    int width;                  /**< 图片宽度（像素） */
+    int height;                 /**< 图片高度（像素） */
+    int block_size;             /**< 分块大小（字节） */
+    int block_count;            /**< 总分块数 */
     int total_size;             /**< 设备流总字节数 */
     display_block_info_t blocks[64]; /**< 分块列表（最多64块） */
 } display_task_info_t;
 
 typedef struct {
-    bool registered;           /**< 是否已注册 */
-    char verify_code[7];       /**< 6位验证码 */
-    char device_code[32];      /**< 设备编码 */
-    char device_name[64];      /**< 设备名称 */
-    char status[16];           /**< 设备状态 */
-    int code_expire_sec;       /**< 验证码剩余有效期（秒） */
-    char code_version[32];     /**< 验证码版本号 */
-    bool has_display_task;     /**< 是否有待执行的显示任务 */
+    bool registered;            /**< 是否已注册 */
+    char verify_code[7];        /**< 6 位验证码 */
+    char device_code[32];       /**< 设备编码 */
+    char device_name[64];       /**< 设备名称 */
+    char status[16];            /**< 设备状态 */
+    int code_expire_sec;        /**< 验证码剩余有效期（秒） */
+    char code_version[32];      /**< 验证码版本号 */
+    bool has_display_task;      /**< 是否有待执行的显示任务 */
     display_task_info_t display_task; /**< 显示任务信息 */
 } device_client_info_t;
 

@@ -1,0 +1,90 @@
+menu "SD 存储配置"
+
+config SD_STORAGE_ENABLED
+    bool "启用 SD 卡存储功能"
+    default y
+    help
+        开启后将初始化 SD 卡并挂载文件系统。
+
+choice SD_STORAGE_MODE
+    bool "SD 卡接口模式"
+    default SD_STORAGE_MODE_SPI
+    depends on SD_STORAGE_ENABLED
+    help
+        选择 SD 卡通信模式。
+
+config SD_STORAGE_MODE_SPI
+    bool "SPI 模式"
+    help
+        使用 SPI 总线通信，速度较慢但兼容性好。
+
+config SD_STORAGE_MODE_SDIO
+    bool "SDIO 模式"
+    help
+        使用 SDIO 总线通信，速度更快但需要更多 GPIO。
+endchoice
+
+config SD_STORAGE_SPI_MISO
+    int "SPI MISO GPIO"
+    default 41
+    depends on SD_STORAGE_MODE_SPI
+    help
+        SPI 模式下 MISO 信号引脚。
+        已修订为 GPIO 41 以避开 PSRAM 冲突。
+
+config SD_STORAGE_SPI_MOSI
+    int "SPI MOSI GPIO"
+    default 39
+    depends on SD_STORAGE_MODE_SPI
+    help
+        SPI 模式下 MOSI 信号引脚。
+        已修订为 GPIO 39 以避开 PSRAM 冲突。
+
+config SD_STORAGE_SPI_CLK
+    int "SPI CLK GPIO"
+    default 40
+    depends on SD_STORAGE_MODE_SPI
+    help
+        SPI 模式下时钟信号引脚。
+        已修订为 GPIO 40 以避开 PSRAM 冲突。
+
+config SD_STORAGE_SPI_CS
+    int "SPI CS GPIO"
+    default 42
+    depends on SD_STORAGE_MODE_SPI
+    help
+        SPI 模式下片选信号引脚。
+        已修订为 GPIO 42 以避开 PSRAM 冲突。
+
+config SD_STORAGE_MOUNT_POINT
+    string "SD 卡挂载路径"
+    default "/sdcard"
+    depends on SD_STORAGE_ENABLED
+    help
+        SD 卡文件系统挂载点路径。
+
+config SD_STORAGE_MAX_FILES
+    int "最大同时打开文件数"
+    default 5
+    range 1 20
+    depends on SD_STORAGE_ENABLED
+    help
+        FatFS 同时打开文件的最大数量。
+
+config SD_STORAGE_PLAYLIST_MAX_ITEMS
+    int "播放列表最大项目数"
+    default 256
+    range 16 1024
+    depends on SD_STORAGE_ENABLED
+    help
+        播放列表支持的最大图片数量。
+
+config SD_STORAGE_PLAY_INTERVAL_MS
+    int "默认播放间隔（毫秒）"
+    default 60000
+    range 5000 3600000
+    depends on SD_STORAGE_ENABLED
+    help
+        图片切换的默认时间间隔。
+
+endmenu
