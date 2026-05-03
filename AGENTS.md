@@ -15,6 +15,7 @@
 | **编译烧录** | 用户自行执行编译和烧录，AI 不代劳 |
 | **构建命令** | `cmd /c "cd /d <项目路径> && idf.py build"` |
 | **烧录命令** | `cmd /c "cd /d <项目路径> && idf.py -p COM<X> flash"` |
+| **学习导览** | 新增/调整主流程后同步维护 `docs/使用指南/ESP32代码导览.md` |
 
 ## 1. 产品概述
 
@@ -222,12 +223,18 @@
 
 | 组件 | 职责 |
 |------|------|
+| main | 启动入口、任务创建、配网状态回调、模式编排 |
+| album_button | GPIO0/GPIO4 按键扫描与事件缓存 |
+| album_online | 在线注册、心跳轮询、强制拉取调度 |
+| album_display_task | displayTask 分块下载、CRC 校验、元数据校验、刷新确认 |
+| album_ui | 配网/成功/验证码/错误提示界面、防烧屏白刷 |
+| album_offline | TF 卡离线模式启动、停止、GPIO41/GPIO42 监控 |
 | display | 屏幕驱动、帧缓冲、刷新逻辑 |
-| network | WiFi 连接、HTTP 客户端、任务拉取 |
-| storage | NVS 配置管理 |
+| device_client | HTTP 客户端、设备注册、心跳、任务拉取接口 |
 | utils | 日志、错误码、CRC、时间工具 |
-| app_core | 业务状态机、事件分发、按钮处理 |
 | provisioning | AP 模式、Web 服务器、配网页面 |
+
+> 新手阅读建议：先从 `docs/使用指南/ESP32代码导览.md` 顺着 `app_main()` 阅读，再进入各模块细节。
 
 ## 8. 代码规范
 
@@ -370,26 +377,27 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 | 配网功能 (AP + Web) | ✅ 完成 | `components/provisioning/` |
 | WiFi 断线自动重连 | ✅ 完成 | `prov_web.c:902-943` |
 | 设备注册接口 | ✅ 完成 | `device_client.c:429-469` |
-| 验证码显示 | ✅ 完成 | `main.c:169-202` |
+| 验证码显示 | ✅ 完成 | `main/album_ui.c` |
 | deviceCode 持久化 | ✅ 完成 | `device_client.c:529-572` |
-| 心跳机制 (20秒轮询) | ✅ 完成 | `main.c:611-769` |
-| displayTask 检测 | ✅ 完成 | `main.c:694-723` |
-| 分块下载 + CRC32 校验 | ✅ 完成 | `main.c:490-558` |
+| 心跳机制 (20秒轮询) | ✅ 完成 | `main/album_online.c` |
+| displayTask 检测 | ✅ 完成 | `main/album_online.c` |
+| 分块下载 + CRC32 校验 | ✅ 完成 | `main/album_display_task.c` |
 | 显示任务元数据校验 | ✅ 完成 | 下载前校验宽高、总像素数、分块范围，异常时保持最后一帧 |
-| 横竖图旋转策略 | ✅ 完成 | `main.c:563-574` |
-| 任务完成确认 | ✅ 完成 | `main.c:592-598` |
-| 短按按钮强制拉取新图 (GPIO0) | ✅ 完成 | 短按唤醒在线心跳任务，跳过本地已完成任务判断并重新拉取 |
-| 按钮长按重新配网 (GPIO0) | ✅ 完成 | `main.c:841-883, 934-938` |
-| GPIO4 白刷按钮 | ✅ 完成 | `main.c:855-861, 939-942` |
-| 防烧屏策略 (4小时) | ✅ 完成 | 定时全白刷新 |
+| 横竖图旋转策略 | ✅ 完成 | `main/album_display_task.c` |
+| 任务完成确认 | ✅ 完成 | `main/album_display_task.c` |
+| 短按按钮强制拉取新图 (GPIO0) | ✅ 完成 | `album_button` 产生事件，`album_online` 唤醒心跳并重新拉取 |
+| 按钮长按重新配网 (GPIO0) | ✅ 完成 | `main.c` 处理按键事件并重启配网 |
+| GPIO4 白刷按钮 | ✅ 完成 | `album_button` 产生事件，`album_ui` 执行白刷 |
+| 防烧屏策略 (4小时) | ✅ 完成 | `main/album_ui.c` |
+| 主任务启动错误检查 | ✅ 完成 | 按键、在线、离线、主业务任务创建均检查返回值并记录日志 |
 | TF 卡离线模式 - OFSM 状态机框架 | ✅ 完成 | `components/sd_storage/` |
 | TF 卡离线模式 - SD 卡驱动 (轮询式初始化) | ✅ 完成 | `sd_card.c` |
 | TF 卡离线模式 - 图片存储 (ELBP 格式+分块读取) | ✅ 完成 | `sd_image_store.c` |
 | TF 卡离线模式 - 播放列表管理 (JSON+NVS进度) | ✅ 完成 | `sd_playlist.c` |
 | TF 卡离线模式 - 资源保护 (帧缓冲锁+模式切换) | ✅ 完成 | `app_resource.c` |
-| TF 卡离线模式 - GPIO41 模式切换检测 | ✅ 完成 | `main.c` offline_mode_monitor_task |
-| TF 卡离线模式 - GPIO42 下一张按钮 | ✅ 完成 | `main.c` offline_next_button_task |
-| TF 卡离线模式 - 主流程集成 (启动/停止/模式切换) | ✅ 完成 | `main.c` offline_start/stop/monitor |
+| TF 卡离线模式 - GPIO41 模式切换检测 | ✅ 完成 | `main/album_offline.c` |
+| TF 卡离线模式 - GPIO42 下一张按钮 | ✅ 完成 | `main/album_offline.c` |
+| TF 卡离线模式 - 主流程集成 (启动/停止/模式切换) | ✅ 完成 | `main/album_offline.c` |
 | TF 卡离线模式 - 画面显示 (状态机驱动+帧缓冲) | ✅ 完成 | `ofsm_states.c` handle_display_state |
 | TF 卡离线模式 - 错误提示界面 | ✅ 完成 | `ofsm_states.c` display_error_screen |
 | TF 卡离线模式 - PSRAM 帧缓冲分配 | ✅ 完成 | `app_resource.c` MALLOC_CAP_SPIRAM |
@@ -443,7 +451,13 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 
 ```
 已完成组件:
-├── main/                    ✅ 主程序入口、业务编排、在线/离线模式切换
+├── main/                    ✅ 启动编排 + 业务模块
+│   ├── main.c               ✅ 入口、任务创建、配网回调、按键事件分发
+│   ├── album_button.*       ✅ 按键扫描
+│   ├── album_online.*       ✅ 在线注册、心跳、强制拉取调度
+│   ├── album_display_task.* ✅ 分块下载、校验、显示刷新
+│   ├── album_ui.*           ✅ 屏幕提示界面、防烧屏、白刷
+│   └── album_offline.*      ✅ 离线模式编排
 ├── components/
 │   ├── display/             ✅ 显示驱动 + 帧缓冲
 │   ├── device_client/       ✅ 设备注册 + 心跳 + 下载
