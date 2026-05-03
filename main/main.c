@@ -69,6 +69,8 @@ static void device_register_task(void *pvParameters);
 
 static void save_last_display_code(const char *display_code);
 static bool load_last_display_code(char *out_display_code, size_t out_len);
+static void request_force_display_pull(void);
+static void wait_next_poll_or_force_pull(uint32_t timeout_ms);
 
 #if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
 static void offline_gpio_init(void);
@@ -101,6 +103,13 @@ static volatile button_event_t s_button_event = BUTTON_EVENT_NONE;
 static bool s_device_register_task_started = false;
 static TaskHandle_t s_device_register_task_handle = NULL;
 static int64_t s_last_whitening_ms = 0;
+
+/**
+ * @brief 短按强制拉取请求标志
+ *
+ * true 表示在线心跳任务需要跳过本地已完成任务判断，立即向服务端拉取并刷新。
+ */
+static volatile bool s_force_display_pull_requested = false;
 #if (ENABLE_TEMP_COLOR_BLOCKS_SCREEN == 1)
 static bool s_temp_color_blocks_shown = false;
 #endif
@@ -645,6 +654,10 @@ static void display_show_color_blocks_screen(void)
 
 /**
  * @brief 保存最近一次成功显示的任务编码
+ *
+ * @param display_code 显示任务编码
+ *
+ * @return 无
  */
 static void save_last_display_code(const char *display_code)
 {
@@ -672,6 +685,11 @@ static void save_last_display_code(const char *display_code)
 
 /**
  * @brief 读取最近一次成功显示的任务编码
+ *
+ * @param out_display_code 输出缓存
+ * @param out_len 输出缓存长度
+ *
+ * @return 是否读取到有效任务编码
  */
 static bool load_last_display_code(char *out_display_code, size_t out_len)
 {
@@ -695,9 +713,45 @@ static bool load_last_display_code(char *out_display_code, size_t out_len)
 }
 
 /**
+ * @brief 请求在线任务立即拉取最新显示任务
+ *
+ * 短按按钮只设置请求标志并唤醒在线心跳任务，实际网络访问仍由
+ * device_register_task 串行执行，避免按钮任务与心跳任务同时操作屏幕。
+ *
+ * @return 无
+ */
+static void request_force_display_pull(void)
+{
+    s_force_display_pull_requested = true;
+
+    if (s_device_register_task_handle != NULL) {
+        xTaskNotifyGive(s_device_register_task_handle);
+    }
+}
+
+/**
+ * @brief 等待下一次轮询，或被短按按钮提前唤醒
+ *
+ * @param timeout_ms 正常轮询等待时间（毫秒）
+ *
+ * @return 无
+ *
+ * @note 被通知唤醒后仅记录请求标志，由下一轮循环统一处理。
+ */
+static void wait_next_poll_or_force_pull(uint32_t timeout_ms)
+{
+    uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(timeout_ms));
+    if (notified > 0U) {
+        s_force_display_pull_requested = true;
+    }
+}
+
+/**
  * @brief 处理显示任务：下载分块数据并刷新屏幕
  *
  * @param task 显示任务信息
+ *
+ * @return 无
  *
  * 流程：获取详情 -> 逐块下载+CRC校验 -> 写入帧缓冲 -> 刷新屏幕 -> 确认完成
  */
@@ -715,15 +769,38 @@ static void device_client_process_display_task(const display_task_info_t *task)
              task->display_code, task->width, task->height,
              task->block_count, task->total_size);
 
-    if (task->total_size > framebuffer_size || task->total_size == 0) {
-        ESP_LOGE(TAG, "Invalid total_size=%d (panel=%u)", task->total_size, (unsigned)framebuffer_size);
-        return;
-    }
-
     display_task_info_t detail;
     ea_err_t err = device_client_fetch_display_info(task->display_code, &detail);
     if (err != EA_OK) {
         ESP_LOGE(TAG, "Fetch display info failed: %d", err);
+        return;
+    }
+
+    if (detail.display_code[0] == '\0') {
+        snprintf(detail.display_code, sizeof(detail.display_code), "%s", task->display_code);
+    }
+
+    int image_width = (detail.width > 0) ? detail.width : task->width;
+    int image_height = (detail.height > 0) ? detail.height : task->height;
+    int total_size = (detail.total_size > 0) ? detail.total_size : task->total_size;
+
+    if (image_width <= 0 || image_height <= 0 || total_size <= 0) {
+        ESP_LOGE(TAG, "Invalid image metadata: width=%d height=%d total=%d",
+                 image_width, image_height, total_size);
+        return;
+    }
+
+    size_t image_pixel_count = (size_t)image_width * (size_t)image_height;
+    if (image_pixel_count != (size_t)total_size || image_pixel_count > framebuffer_size) {
+        ESP_LOGE(TAG, "Image metadata conflict: pixels=%u total=%d panel=%u",
+                 (unsigned)image_pixel_count, total_size, (unsigned)framebuffer_size);
+        return;
+    }
+
+    size_t block_capacity = sizeof(detail.blocks) / sizeof(detail.blocks[0]);
+    if (detail.block_count <= 0 || detail.block_count > (int)block_capacity) {
+        ESP_LOGE(TAG, "Invalid block_count=%d capacity=%u",
+                 detail.block_count, (unsigned)block_capacity);
         return;
     }
 
@@ -749,12 +826,17 @@ static void device_client_process_display_task(const display_task_info_t *task)
         int retry_count = 0;
         bool block_ok = false;
 
-        size_t max_copy = framebuffer_size - (size_t)detail.blocks[i].offset;
-        size_t expected_len = (size_t)detail.blocks[i].length;
+        if (detail.blocks[i].offset < 0 || detail.blocks[i].length <= 0) {
+            ESP_LOGE(TAG, "Invalid block %d range: offset=%d len=%d",
+                     i, detail.blocks[i].offset, detail.blocks[i].length);
+            return;
+        }
 
-        if (expected_len > max_copy) {
-            ESP_LOGE(TAG, "Block %d overflow: offset=%u len=%u max=%u",
-                     i, (unsigned)detail.blocks[i].offset, (unsigned)expected_len, (unsigned)max_copy);
+        size_t block_offset = (size_t)detail.blocks[i].offset;
+        size_t expected_len = (size_t)detail.blocks[i].length;
+        if (block_offset > (size_t)total_size || expected_len > ((size_t)total_size - block_offset)) {
+            ESP_LOGE(TAG, "Block %d overflow: offset=%u len=%u total=%u",
+                     i, (unsigned)block_offset, (unsigned)expected_len, (unsigned)total_size);
             return;
         }
 
@@ -799,7 +881,7 @@ static void device_client_process_display_task(const display_task_info_t *task)
             return;
         }
 
-        memcpy(frame_buf + detail.blocks[i].offset, block_buf, block_len);
+        memcpy(frame_buf + block_offset, block_buf, block_len);
         heap_caps_free(block_buf);
         total_downloaded += block_len;
 
@@ -814,12 +896,16 @@ static void device_client_process_display_task(const display_task_info_t *task)
                  (unsigned)total_downloaded);
     }
 
+    if (total_downloaded != (size_t)total_size) {
+        ESP_LOGE(TAG, "Downloaded size mismatch: actual=%u expected=%u",
+                 (unsigned)total_downloaded, (unsigned)total_size);
+        return;
+    }
+
     /* 服务端字节流转为设备端帧缓冲格式（按整帧像素转换） */
-    convert_stream_to_framebuffer(frame_buf, frame_buf, framebuffer_size);
+    convert_stream_to_framebuffer(frame_buf, frame_buf, (size_t)total_size);
 
     display_rotation_t rotation = DISPLAY_ROTATION_0;
-    int image_width = (detail.width > 0) ? detail.width : task->width;
-    int image_height = (detail.height > 0) ? detail.height : task->height;
     if (image_width > image_height) {
         rotation = DISPLAY_ROTATION_90;
         ESP_LOGI(TAG, "Landscape image (%dx%d), rotating 90 degrees",
@@ -831,7 +917,7 @@ static void device_client_process_display_task(const display_task_info_t *task)
 
     display_frame_desc_t frame = {
         .data = frame_buf,
-        .length = framebuffer_size,
+        .length = (size_t)total_size,
         .width = (uint16_t)image_width,
         .height = (uint16_t)image_height,
         .full_refresh = true,
@@ -900,6 +986,13 @@ static void device_register_task(void *pvParameters)
     }
 
     while (1) {
+        bool force_pull = s_force_display_pull_requested;
+        if (force_pull) {
+            s_force_display_pull_requested = false;
+            (void)ulTaskNotifyTake(pdTRUE, 0);
+            ESP_LOGI(TAG, "Force display pull requested by short press");
+        }
+
         memset(&info, 0, sizeof(info));
         ea_err_t err = device_client_heartbeat(&info);
 
@@ -924,7 +1017,7 @@ static void device_register_task(void *pvParameters)
                 vTaskDelete(NULL);
                 return;
             }
-            vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
+            wait_next_poll_or_force_pull(DEVICE_EINK_REFRESH_INTERVAL_MS);
             continue;
         }
 
@@ -952,15 +1045,18 @@ static void device_register_task(void *pvParameters)
                 char completed_display_code[32] = {0};
                 if (load_last_display_code(completed_display_code, sizeof(completed_display_code)) &&
                     strcmp(completed_display_code, info.display_task.display_code) == 0 &&
-                    !startup_force_redraw_pending) {
+                    !startup_force_redraw_pending &&
+                    !force_pull) {
                     ESP_LOGI(TAG, "Display task already completed locally, skip redraw: %s",
                              info.display_task.display_code);
-                    vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
+                    wait_next_poll_or_force_pull(DEVICE_EINK_REFRESH_INTERVAL_MS);
                     continue;
                 }
 
                 if (startup_force_redraw_pending) {
                     ESP_LOGI(TAG, "Startup first pull: force redraw from latest server task");
+                } else if (force_pull) {
+                    ESP_LOGI(TAG, "Short press pull: redraw current server task");
                 }
 
                 ESP_LOGI(TAG, "Display task found: displayCode=%s", info.display_task.display_code);
@@ -975,11 +1071,15 @@ static void device_register_task(void *pvParameters)
                          (unsigned)uxTaskGetStackHighWaterMark(NULL));
 #endif
             } else {
-                ESP_LOGI(TAG, "Heartbeat ok, no display task");
+                if (force_pull) {
+                    ESP_LOGI(TAG, "Short press pull completed, no display task");
+                } else {
+                    ESP_LOGI(TAG, "Heartbeat ok, no display task");
+                }
                 startup_force_redraw_pending = false;
             }
 
-            vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
+            wait_next_poll_or_force_pull(DEVICE_EINK_REFRESH_INTERVAL_MS);
             continue;
         }
 
@@ -998,7 +1098,7 @@ static void device_register_task(void *pvParameters)
                     is_paired = true;
                     need_display_pair_success = true;
                     display_success_info();
-                    vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
+                    wait_next_poll_or_force_pull(DEVICE_EINK_REFRESH_INTERVAL_MS);
                     continue;
                 }
                 display_verify_code_info(info.verify_code);
@@ -1021,7 +1121,7 @@ static void device_register_task(void *pvParameters)
             ESP_LOGI(TAG, "Heartbeat unregistered, verify code unchanged");
         }
 
-        vTaskDelay(pdMS_TO_TICKS(DEVICE_EINK_REFRESH_INTERVAL_MS));
+        wait_next_poll_or_force_pull(DEVICE_EINK_REFRESH_INTERVAL_MS);
     }
 }
 
@@ -1092,10 +1192,11 @@ static void button_gpio_init(void)
  *
  * 轮询检测按钮状态，区分短按和长按事件。
  * 长按3秒触发重新配网。
+ * 短按触发在线任务立即心跳拉取最新显示任务。
  *
  * @param pvParameters 任务参数（未使用）
  *
- * TODO: 后续添加短按事件支持，用于强制拉取新图等操作
+ * @return 无
  */
 static void button_task(void *pvParameters)
 {
@@ -1212,13 +1313,16 @@ void app_main(void)
  *
  * @param prov 配网上下文
  *
+ * @return 无
+ *
  * 检查按钮事件标志并执行相应操作。
  */
 static void handle_button_event(prov_ctx_t *prov)
 {
 #if defined(CONFIG_SD_STORAGE_ENABLED) && CONFIG_SD_STORAGE_ENABLED
     if (app_resource_get_mode() == APP_MODE_OFFLINE) {
-        if (s_button_event == BUTTON_EVENT_LONG_PRESS) {
+        if (s_button_event == BUTTON_EVENT_LONG_PRESS || s_button_event == BUTTON_EVENT_SHORT_PRESS) {
+            ESP_LOGI(TAG, "Button event ignored in offline mode: %d", s_button_event);
             s_button_event = BUTTON_EVENT_NONE;
             return;
         }
@@ -1234,8 +1338,11 @@ static void handle_button_event(prov_ctx_t *prov)
         s_button_event = BUTTON_EVENT_NONE;
         ESP_LOGI(TAG, "=== Button: GPIO4 pressed - force white refresh ===");
         display_force_white_refresh();
+    } else if (s_button_event == BUTTON_EVENT_SHORT_PRESS) {
+        s_button_event = BUTTON_EVENT_NONE;
+        ESP_LOGI(TAG, "=== Button: Short press detected - force display pull ===");
+        request_force_display_pull();
     }
-    /* TODO: 后续添加短按处理 */
 }
 
 /**
