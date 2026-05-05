@@ -14,8 +14,11 @@
 
 #include "esp_vfs_fat.h"
 #include "driver/sdspi_host.h"
+#include "driver/spi_master.h"
 #include "sdmmc_cmd.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include <string.h>
 
@@ -49,6 +52,9 @@ static const char *TAG = "SD_CARD";
 
 /** 模块是否已初始化 */
 static bool s_initialized = false;
+
+/** SPI 总线是否已初始化 */
+static bool s_spi_initialized = false;
 
 /** SD 卡配置 */
 static sd_card_config_t s_config = {0};
@@ -163,13 +169,18 @@ sd_poll_state_t sd_card_init_poll(void)
         break;
 
     case SD_POLL_STATE_SPI_INIT:
-        // ESP-IDF v6.0: SPI 初始化和挂载合并在 esp_vfs_fat_sdspi_mount 中
-        // 跳过单独的 SPI 初始化步骤，直接进入卡检测
+        // SD 卡上电稳定延迟
+        EA_LOGI(TAG, "Waiting for SD card power-up: %dms", SD_CARD_POWER_UP_DELAY_MS);
+        vTaskDelay(pdMS_TO_TICKS(SD_CARD_POWER_UP_DELAY_MS));
         s_poll_state = SD_POLL_STATE_CARD_DETECT;
         s_retry_count = 0;
         break;
 
     case SD_POLL_STATE_CARD_DETECT:
+        // 每次挂载尝试前等待
+        if (s_retry_count > 0) {
+            vTaskDelay(pdMS_TO_TICKS(SD_CARD_RETRY_DELAY_MS));
+        }
         // 执行挂载（包含卡检测）
         {
             ea_err_t err = do_mount();
@@ -242,9 +253,12 @@ ea_err_t sd_card_deinit(void)
     }
 
     // 释放 SPI 总线
-    esp_err_t err = spi_bus_free(SD_SPI_HOST);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        EA_LOGW(TAG, "Failed to free SPI bus: %s", esp_err_to_name(err));
+    if (s_spi_initialized) {
+        esp_err_t err = spi_bus_free(SD_SPI_HOST);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            EA_LOGW(TAG, "Failed to free SPI bus: %s", esp_err_to_name(err));
+        }
+        s_spi_initialized = false;
     }
 
     // 重置状态
@@ -299,7 +313,10 @@ ea_err_t sd_card_reset(void)
     }
 
     // 释放 SPI 总线
-    spi_bus_free(SD_SPI_HOST);
+    if (s_spi_initialized) {
+        spi_bus_free(SD_SPI_HOST);
+        s_spi_initialized = false;
+    }
 
     // 重置状态
     s_poll_state = SD_POLL_STATE_IDLE;
@@ -328,7 +345,51 @@ const char *sd_poll_state_to_str(sd_poll_state_t state)
 
 static ea_err_t do_mount(void)
 {
-    // ESP-IDF v6.0: 配置 SDSPI 设备
+    // 初始化 SPI 总线（仅首次）
+    if (!s_spi_initialized) {
+        spi_bus_config_t bus_cfg = {
+            .mosi_io_num = s_config.spi_mosi,
+            .miso_io_num = s_config.spi_miso,
+            .sclk_io_num = s_config.spi_clk,
+            .quadwp_io_num = -1,
+            .quadhd_io_num = -1,
+            .max_transfer_sz = 4096,
+        };
+
+        esp_err_t ret = spi_bus_initialize(SD_SPI_HOST, &bus_cfg, SPI_DMA_CH_AUTO);
+        if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+            EA_LOGE(TAG, "Failed to initialize SPI bus: %s", esp_err_to_name(ret));
+            return EA_ERR_SD_MOUNT_FAILED;
+        }
+        s_spi_initialized = true;
+
+        // SPI 总线初始化后发送空时钟，帮助 SD 卡完成上电复位
+        // SD 规范要求至少 74 个时钟周期，CS 拉高
+        EA_LOGD(TAG, "Sending initial clock cycles to SD card");
+        spi_device_handle_t spi_dummy;
+        spi_device_interface_config_t dummy_cfg = {
+            .command_bits = 0,
+            .address_bits = 0,
+            .dummy_bits = 0,
+            .mode = 0,
+            .clock_speed_hz = 400 * 1000,
+            .spics_io_num = -1,
+            .queue_size = 1,
+        };
+        if (spi_bus_add_device(SD_SPI_HOST, &dummy_cfg, &spi_dummy) == ESP_OK) {
+            // 发送 10 字节空数据（80 个时钟周期）
+            uint8_t dummy_tx[10] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                     0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+            spi_transaction_t trans = {0};
+            trans.length = sizeof(dummy_tx) * 8;
+            trans.tx_buffer = dummy_tx;
+            trans.rx_buffer = NULL;
+            spi_device_polling_transmit(spi_dummy, &trans);
+            spi_bus_remove_device(spi_dummy);
+        }
+    }
+
+    // 配置 SDSPI 设备
     sdspi_device_config_t device_cfg = SDSPI_DEVICE_CONFIG_DEFAULT();
     device_cfg.host_id = SD_SPI_HOST;
     device_cfg.gpio_cs = s_config.spi_cs;
@@ -344,20 +405,26 @@ static ea_err_t do_mount(void)
         .allocation_unit_size = 16 * 1024,
     };
 
-    // ESP-IDF v6.0: 使用 esp_vfs_fat_sdspi_mount
-    // 此函数会自动初始化 SPI 总线、检测卡、挂载文件系统
+    // 挂载文件系统
     esp_err_t ret = esp_vfs_fat_sdspi_mount(s_config.mount_point, &host, &device_cfg, &mount_config, &s_card);
 
     if (ret == ESP_OK) {
         EA_LOGI(TAG, "SD card mounted at %s", s_config.mount_point);
         return EA_OK;
-    } else if (ret == ESP_ERR_NOT_FOUND) {
-        // 无卡
-        return EA_ERR_SD_NO_CARD;
-    } else {
-        EA_LOGE(TAG, "Failed to mount SD card: %s", esp_err_to_name(ret));
-        return EA_ERR_SD_MOUNT_FAILED;
     }
+
+    // 挂载失败
+    EA_LOGE(TAG, "Failed to mount SD card: %s", esp_err_to_name(ret));
+
+    // 释放 SPI 总线，下次重试会重新初始化
+    spi_bus_free(SD_SPI_HOST);
+    s_spi_initialized = false;
+    s_card = NULL;
+
+    if (ret == ESP_ERR_NOT_FOUND) {
+        return EA_ERR_SD_NO_CARD;
+    }
+    return EA_ERR_SD_MOUNT_FAILED;
 }
 
 static void update_capacity_info(void)

@@ -78,9 +78,9 @@ static ofsm_config_t s_config = {0};
 /** 各状态的默认配置 */
 static const ofsm_state_config_t s_default_state_configs[] = {
     [OFSM_STATE_INIT] = {
-        .timeout_ms = INIT_TIMEOUT_MS,
-        .retry_count = 3,
-        .retry_delay_ms = 1000,
+        .timeout_ms = 0,  /* 无超时，由 sd_card_init_poll 内部管理重试 */
+        .retry_count = 0,
+        .retry_delay_ms = 0,
         .allow_interrupt = false
     },
     [OFSM_STATE_INIT_FAILED] = {
@@ -140,15 +140,15 @@ typedef struct {
 static const transition_result_t s_transition_table[OFSM_STATE_SHUTDOWN + 1][OFSM_EVENT_RECOVER + 1] = {
     /* OFSM_STATE_INIT */
     [OFSM_STATE_INIT] = {
-        [OFSM_EVENT_TIMER]         = {OFSM_STATE_INIT_FAILED, true},   /* 初始化超时 → 失败 */
+        [OFSM_EVENT_TIMER]         = {OFSM_STATE_INIT, true},           /* 轮询继续初始化 */
         [OFSM_EVENT_BUTTON_NEXT]   = {OFSM_STATE_INIT, false},         /* 忽略按钮事件 */
         [OFSM_EVENT_SD_INSERTED]   = {OFSM_STATE_INIT, false},         /* 忽略 SD 卡事件 */
         [OFSM_EVENT_SD_REMOVED]    = {OFSM_STATE_INIT, false},         /* 忽略 SD 卡事件 */
-        [OFSM_EVENT_LOAD_COMPLETE] = {OFSM_STATE_INIT, false},         /* 忽略加载事件 */
-        [OFSM_EVENT_LOAD_FAILED]   = {OFSM_STATE_INIT, false},         /* 忽略加载事件 */
+        [OFSM_EVENT_LOAD_COMPLETE] = {OFSM_STATE_LOADING, true},        /* 初始化成功 → 加载 */
+        [OFSM_EVENT_LOAD_FAILED]   = {OFSM_STATE_INIT_FAILED, true},   /* 初始化失败 */
         [OFSM_EVENT_DISPLAY_DONE]  = {OFSM_STATE_INIT, false},         /* 忽略显示事件 */
         [OFSM_EVENT_MODE_SWITCH]   = {OFSM_STATE_SHUTDOWN, true},      /* 模式切换 → 关闭 */
-        [OFSM_EVENT_RECOVER]       = {OFSM_STATE_INIT, true}           /* 恢复 → 重新初始化 */
+        [OFSM_EVENT_RECOVER]       = {OFSM_STATE_INIT, true}           /* 恢复 → 触发初始化 */
     },
     /* OFSM_STATE_INIT_FAILED */
     [OFSM_STATE_INIT_FAILED] = {
@@ -362,6 +362,10 @@ ea_err_t ofsm_start(void)
     if (cfg != NULL && cfg->timeout_ms > 0) {
         start_state_timer(cfg->timeout_ms);
     }
+
+    // 发送初始事件触发 INIT 状态处理
+    ofsm_event_t initial_event = OFSM_EVENT_RECOVER;
+    xQueueSend(s_event_queue, &initial_event, 0);
 
     EA_LOGI(TAG, "State machine started, initial state: %s", ofsm_state_to_str(s_current_state));
     return EA_OK;

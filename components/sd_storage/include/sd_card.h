@@ -40,7 +40,10 @@ extern "C" {
 #define SD_CARD_MOUNT_POINT "/sdcard"
 
 /** SD 卡初始化最大重试次数 */
-#define SD_CARD_MAX_RETRY_COUNT 3
+#define SD_CARD_MAX_RETRY_COUNT 5
+
+/** SD 卡上电稳定延迟（毫秒） */
+#define SD_CARD_POWER_UP_DELAY_MS 500
 
 /** SD 卡初始化重试间隔（毫秒） */
 #define SD_CARD_RETRY_DELAY_MS 1000

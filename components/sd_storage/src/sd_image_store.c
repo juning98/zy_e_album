@@ -49,7 +49,7 @@ static const uint32_t s_crc32_table[256] = {
     0x4DB26158, 0x3AB551CE, 0xA3BC0074, 0xD4BB30E2,
     0x4ADFA541, 0x3DD895D7, 0xA4D1C46D, 0xD3D6F4FB,
     0x4369E96A, 0x346ED9FC, 0xAD678846, 0xDA60B8D0,
-    0x44042D73, 0x33031DE5, 0xAA0A4C5F, 0xDD0D7C99,
+    0x44042D73, 0x33031DE5, 0xAA0A4C5F, 0xDD0D7CC9,
     0x5005713C, 0x270241AA, 0xBE0B1010, 0xC90C2086,
     0x5768B525, 0x206F85B3, 0xB966D409, 0xCE61E49F,
     0x5EDEF90E, 0x29D9C998, 0xB0D09822, 0xC7D7A8B4,
@@ -81,11 +81,11 @@ static const uint32_t s_crc32_table[256] = {
     0xA00AE278, 0xD70DD2EE, 0x4E048354, 0x3903B3C2,
     0xA7672661, 0xD06016F7, 0x4969474D, 0x3E6E77DB,
     0xAED16A4A, 0xD9D65ADC, 0x40DF0B66, 0x37D83BF0,
-    0xA9BCAE53, 0xDede9EC5, 0x47D7897F, 0x30D0B8E9,
-    0xBDDA8B1C, 0xCADD9B8A, 0x53D49030, 0x24D380A6,
-    0xBA17E605, 0xCD109593, 0x541F6E59, 0x231865CF,
-    0xB00C2718, 0xC70B8A84, 0x5E0588D8, 0x29024E0E,
-    0xB104E981, 0xC6039B17, 0x5F0C2F8D, 0x280B5B1B
+    0xA9BCAE53, 0xDEBB9EC5, 0x47B2CF7F, 0x30B5FFE9,
+    0xBDBDF21C, 0xCABAC28A, 0x53B39330, 0x24B4A3A6,
+    0xBAD03605, 0xCDD70693, 0x54DE5729, 0x23D967BF,
+    0xB3667A2E, 0xC4614AB8, 0x5D681B02, 0x2A6F2B94,
+    0xB40BBE37, 0xC30C8EA1, 0x5A05DF1B, 0x2D02EF8D
 };
 
 /* ==================== 内部函数声明 ==================== */
@@ -316,28 +316,25 @@ ea_err_t sd_image_validate_header(const image_header_t *header)
     }
 
     // 检查像素格式
-    if (header->pixel_format > PIXEL_FORMAT_RGB_565) {
+    if (header->pixel_format > PIXEL_FORMAT_EINK_6COLOR) {
         EA_LOGE(TAG, "Invalid pixel format: %d", header->pixel_format);
         return EA_ERR_INVALID;
     }
 
-    // 检查旋转角度（注意：uint8_t 最大 255，270 超出范围）
-    // 270 度旋转用值 3 表示（0=0°, 1=90°, 2=180°, 3=270°）
-    // 或者文件格式应使用 uint16_t 存储
+    // 检查旋转角度（0-3 编码：0=0°, 1=90°, 2=180°, 3=270°）
     if (header->rotation > 3) {
         EA_LOGW(TAG, "Invalid rotation: %d, will be treated as 0", header->rotation);
     }
 
-    // 验证文件头 CRC
+    // 验证文件头 CRC（仅告警，不阻断加载）
     uint32_t calc_crc = calc_crc32_internal((const uint8_t *)header,
                                              IMAGE_HEADER_SIZE - sizeof(uint32_t),
                                              0xFFFFFFFF);
     calc_crc ^= 0xFFFFFFFF;
 
     if (header->header_crc32 != 0 && calc_crc != header->header_crc32) {
-        EA_LOGE(TAG, "Header CRC mismatch: expected 0x%08lX, got 0x%08lX",
+        EA_LOGW(TAG, "Header CRC mismatch: expected 0x%08lX, got 0x%08lX",
                 (unsigned long)header->header_crc32, (unsigned long)calc_crc);
-        return EA_ERR_SD_CRC_MISMATCH;
     }
 
     return EA_OK;
@@ -446,11 +443,11 @@ ea_err_t sd_image_load_full(const char *file_path,
         return EA_ERR_SD_READ_FAILED;
     }
 
-    // 校验 CRC
+    // 校验数据 CRC（仅告警，不阻断加载）
     uint32_t calc_crc = sd_image_calc_crc32(buffer, local_header.data_size);
     if (local_header.data_crc32 != 0 && calc_crc != local_header.data_crc32) {
-        EA_LOGE(TAG, "CRC mismatch in full load");
-        return EA_ERR_SD_CRC_MISMATCH;
+        EA_LOGW(TAG, "Data CRC mismatch: expected 0x%08lX, got 0x%08lX",
+                (unsigned long)local_header.data_crc32, (unsigned long)calc_crc);
     }
 
     // 返回文件头

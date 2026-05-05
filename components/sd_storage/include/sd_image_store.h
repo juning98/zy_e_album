@@ -60,7 +60,8 @@ typedef enum {
     PIXEL_FORMAT_MONO = 0,      /**< 单色黑白 */
     PIXEL_FORMAT_GRAY_4 = 1,    /**< 4 级灰度 */
     PIXEL_FORMAT_GRAY_16 = 2,   /**< 16 级灰度 */
-    PIXEL_FORMAT_RGB_565 = 3    /**< RGB565 彩色 */
+    PIXEL_FORMAT_RGB_565 = 3,   /**< RGB565 彩色 */
+    PIXEL_FORMAT_EINK_6COLOR = 4 /**< 6 色墨水屏（黑白黄红蓝绿） */
 } pixel_format_t;
 
 /**

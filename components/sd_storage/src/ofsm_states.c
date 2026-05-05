@@ -265,6 +265,18 @@ static ea_err_t handle_init_state(void)
 {
     EA_LOGI(TAG, "Handling INIT state: initializing SD card");
 
+    // 从 INIT_FAILED 重入时，重置 SD 卡模块以允许重新初始化
+    sd_poll_state_t current_poll_state = sd_card_get_poll_state();
+    if (current_poll_state == SD_POLL_STATE_FAILED) {
+        EA_LOGI(TAG, "SD card was in FAILED state, resetting for retry");
+        ea_err_t err = sd_card_reset();
+        if (err != EA_OK) {
+            EA_LOGE(TAG, "Failed to reset SD card module: %d", err);
+            s_ctx.last_error = OFSM_ERROR_SD_INIT;
+            return ofsm_send_event(OFSM_EVENT_LOAD_FAILED, 0);
+        }
+    }
+
     // 轮询 SD 卡初始化
     sd_poll_state_t poll_state = sd_card_init_poll();
 
@@ -363,13 +375,34 @@ static ea_err_t handle_loading_state(void)
         return ofsm_send_event(OFSM_EVENT_LOAD_FAILED, 0);
     }
 
+    // 将服务端像素编码转换为设备端显示编码
+    // 服务端: BLACK=0x00, WHITE=0xFF, YELLOW=0xFC, RED=0xE0, BLUE=0x03, GREEN=0x1C
+    // 设备端: BLACK=0x00, WHITE=0x11, YELLOW=0x22, RED=0x33, BLUE=0x55, GREEN=0x66
+    for (size_t i = 0; i < bytes_read; i++) {
+        uint8_t pixel = frame_buf[i];
+        switch (pixel) {
+        case 0xFF: frame_buf[i] = 0x11; break;
+        case 0xFC: frame_buf[i] = 0x22; break;
+        case 0xE0: frame_buf[i] = 0x33; break;
+        case 0x03: frame_buf[i] = 0x55; break;
+        case 0x1C: frame_buf[i] = 0x66; break;
+        default: break;
+        }
+    }
+
     // 释放帧缓冲
     release_frame_buffer();
 
     // 保存图片元数据
     s_ctx.current_width = header.width;
     s_ctx.current_height = header.height;
-    s_ctx.current_rotation = header.rotation;
+    // 旋转角度编码转换：ELBP文件头使用 0-3 编码（0=0°, 1=90°, 2=180°, 3=270°）
+    switch (header.rotation) {
+    case 1:  s_ctx.current_rotation = 90; break;
+    case 2:  s_ctx.current_rotation = 180; break;
+    case 3:  s_ctx.current_rotation = 270; break;
+    default: s_ctx.current_rotation = 0; break;
+    }
 
     EA_LOGI(TAG, "Image loaded: %s (%dx%d, rotation=%d)",
             item.full_path, header.width, header.height, header.rotation);
