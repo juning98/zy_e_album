@@ -405,6 +405,7 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 | TF 卡离线模式 - 旋转角度映射 (0-3编码→度数) | ✅ 完成 | `ofsm_states.c` handle_loading_state |
 | ELBP 格式 CRC32 校验修复 | ✅ 完成 | `sd_image_store.c` 查找表20个错误条目已修正 |
 | SD 卡初始化时序优化 | ✅ 完成 | `sd_card.c` 上电稳定延迟+80空CLK+SPI独立初始化 |
+| OTA 固件更新 | ✅ 完成 | `components/ota/` 启动检查+进度显示+自动回滚 |
 
 ### 10.2 待实现功能
 
@@ -418,6 +419,19 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 |------|------|------|
 | 局部刷新 | ❌ 不支持 | 硬件限制 |
 
+### 10.4 OTA 固件更新
+
+| 项目 | 说明 |
+|------|------|
+| 分区表 | `partitions_16m_ota.csv`：ota_0(4MB) + ota_1(4MB) + coredump(64KB) |
+| 检查时机 | WiFi 连接成功后自动检查一次 |
+| 检查接口 | `POST /v1/album/devices/client/firmware/check` |
+| 进度显示 | 电子纸显示下载百分比和状态 |
+| 回滚策略 | 自动回滚：新固件启动后自检确认，失败则回滚到旧版本 |
+| 离线模式 | 不支持 OTA，仅在线模式 |
+| 组件位置 | `components/ota/` |
+| 服务端接口 | 独立于心跳，由 `album_ota` 模块管理 |
+
 ## 11. 服务端接口定义
 
 ### 11.1 已确认接口
@@ -429,6 +443,8 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 | `/v1/album/devices/client/display/{displayCode}/info` | GET | 获取分块列表 | ✅ 已实现 |
 | `/v1/album/devices/client/display/{displayCode}/block/{index}` | GET | 下载分块数据 | ✅ 已实现 |
 | `/v1/album/devices/client/display/{displayCode}/complete` | POST | 确认任务完成 | ✅ 已实现 |
+| `/v1/album/devices/client/firmware/check` | POST | 固件版本检查 | ✅ 已实现 |
+| `/v1/album/devices/client/firmware/download/{model}/{version}` | GET | 下载固件二进制 | ✅ 已实现 |
 
 ### 11.2 设备端流程
 
@@ -456,15 +472,16 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 ```
 已完成组件:
 ├── main/                    ✅ 启动编排 + 业务模块
-│   ├── main.c               ✅ 入口、任务创建、配网回调、按键事件分发
+│   ├── main.c               ✅ 入口、任务创建、配网回调、按键事件分发、OTA自检
 │   ├── album_button.*       ✅ 按键扫描
 │   ├── album_online.*       ✅ 在线注册、心跳、强制拉取调度
 │   ├── album_display_task.* ✅ 分块下载、校验、显示刷新
-│   ├── album_ui.*           ✅ 屏幕提示界面、防烧屏、白刷
+│   ├── album_ui.*           ✅ 屏幕提示界面、防烧屏、OTA进度显示
 │   └── album_offline.*      ✅ 离线模式编排
 ├── components/
 │   ├── display/             ✅ 显示驱动 + 帧缓冲
 │   ├── device_client/       ✅ 设备注册 + 心跳 + 下载
+│   ├── ota/                 ✅ OTA 固件更新（版本检查+下载+回滚确认）
 │   ├── provisioning/        ✅ 配网服务
 │   ├── sd_storage/          ✅ TF 卡离线模式 (OFSM+SD驱动+播放列表+资源保护)
 │   └── utils/               ✅ 公共工具

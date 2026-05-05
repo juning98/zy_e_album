@@ -1,0 +1,35 @@
+menu "OTA 固件更新配置"
+
+config EA_OTA_CHECK_ON_BOOT
+    bool "启动时自动检查固件更新"
+    default y
+    help
+        WiFi 连接成功后自动检查一次固件更新。
+        如果有新版本则下载并安装。
+
+config EA_OTA_CHECK_INTERVAL_MS
+    int "自动检查间隔（毫秒）"
+    default 0
+    range 0 86400000
+    help
+        两次自动检查之间的间隔。0 表示仅在启动时检查一次。
+        建议仅在启动时检查，避免频繁请求服务端。
+
+config EA_OTA_DOWNLOAD_TIMEOUT_MS
+    int "固件下载超时（毫秒）"
+    default 60000
+    range 30000 300000
+    help
+        下载固件时的 HTTP 超时时间。大固件下载较慢时应适当增大。
+
+config EA_OTA_TASK_STACK_SIZE
+    int "OTA 任务栈大小（字节）"
+    default 8192
+    range 4096 16384
+
+config EA_OTA_TASK_PRIORITY
+    int "OTA 任务优先级"
+    default 4
+    range 1 10
+
+endmenu

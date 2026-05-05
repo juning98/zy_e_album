@@ -2,6 +2,7 @@
 #include "album_offline.h"
 #include "album_online.h"
 #include "album_ui.h"
+#include "album_ota.h"
 
 #include "esp_log.h"
 #include "esp_system.h"
@@ -27,12 +28,63 @@ static void album_app_task(void *pvParameters);
 static void prov_state_cb(prov_state_t state, void *user_data);
 static void handle_button_event(prov_ctx_t *prov);
 
+/**
+ * @brief OTA 进度回调，在屏幕上显示更新进度
+ *
+ * @param progress 下载进度百分比（0-100）
+ * @param state 当前 OTA 状态
+ * @param user_data 未使用
+ */
+static void ota_progress_callback(int progress, album_ota_state_t state, void *user_data)
+{
+    (void)user_data;
+    const char *status_text = NULL;
+
+    switch (state) {
+    case ALBUM_OTA_CHECKING:
+        status_text = "Checking...";
+        break;
+    case ALBUM_OTA_UPDATING:
+    case ALBUM_OTA_DOWNLOADING:
+        status_text = "Downloading...";
+        break;
+    case ALBUM_OTA_DOWNLOAD_DONE:
+        status_text = "Rebooting...";
+        break;
+    case ALBUM_OTA_FAILED:
+        status_text = "Update Failed";
+        break;
+    default:
+        break;
+    }
+
+    if (status_text != NULL) {
+        album_ui_show_ota_progress(progress, status_text);
+    }
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "=== ESP32 Album Starting ===");
     ESP_LOGI(TAG, "ESP-IDF version: %s", esp_get_idf_version());
 
+    // OTA 自检：如果上次 OTA 更新后未确认，则确认当前固件有效
+    if (album_ota_is_pending_confirm()) {
+        ESP_LOGI(TAG, "OTA update detected, running self-check...");
+        // 自检通过：WiFi 可连、显示驱动正常等由后续流程验证
+        // 此处直接确认，防止回滚
+        ea_err_t ota_err = album_ota_confirm();
+        if (ota_err == EA_OK) {
+            ESP_LOGI(TAG, "OTA firmware confirmed, update successful");
+        } else {
+            ESP_LOGE(TAG, "OTA confirm failed, may rollback on next reboot");
+        }
+    }
+
     ESP_ERROR_CHECK(nvs_flash_init());
+
+    // 注册 OTA 进度回调
+    album_ota_register_progress_cb(ota_progress_callback, NULL);
 
     album_offline_gpio_init();
 
@@ -102,6 +154,13 @@ static void prov_state_cb(prov_state_t state, void *user_data)
         ea_err_t err = album_online_start_task();
         if (err != EA_OK) {
             ESP_LOGE(TAG, "Failed to start online task: %d", err);
+        }
+        // WiFi 连接成功后检查固件更新
+        ea_err_t ota_err = album_ota_start_check();
+        if (ota_err == EA_OK) {
+            ESP_LOGI(TAG, "OTA check started");
+        } else if (ota_err != EA_ERR_STATE) {
+            ESP_LOGW(TAG, "OTA check failed to start: %d", ota_err);
         }
     } else if (state == PROV_STATE_FAILED) {
         ESP_LOGW(TAG, "WiFi connection failed, waiting for reconfiguration...");

@@ -264,3 +264,55 @@ void album_ui_show_temp_color_blocks_once(void)
     ESP_LOGI(TAG, "Color blocks screen displayed");
 #endif
 }
+
+void album_ui_show_ota_progress(int progress, const char *status_text)
+{
+    if (display_init(NULL, NULL) != EA_OK) {
+        ESP_LOGE(TAG, "Display init failed");
+        return;
+    }
+
+    ea_err_t err = display_fill_screen(DISPLAY_COLOR_WHITE, true);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "display_fill_screen failed: %d", err);
+        return;
+    }
+
+    // 标题
+    display_draw_text_5x7(100, 20, "FIRMWARE UPDATE", 3, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+
+    // 状态文字
+    if (status_text != NULL) {
+        display_draw_text_5x7(24, 70, status_text, 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    }
+
+    // 进度百分比文字
+    char pct_text[16];
+    snprintf(pct_text, sizeof(pct_text), "%d%%", progress);
+    display_draw_text_5x7(300, 70, pct_text, 2, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+
+    // 进度条外框（使用横线和竖线绘制）
+    uint16_t bar_x = 24;
+    uint16_t bar_y = 120;
+    uint16_t bar_w = 352;
+    uint16_t bar_h = 30;
+    uint16_t bar_right = bar_x + bar_w;
+    uint16_t bar_bottom = bar_y + bar_h;
+    display_draw_hline(bar_x, bar_y, bar_right, DISPLAY_COLOR_BLACK);
+    display_draw_hline(bar_x, bar_bottom, bar_right, DISPLAY_COLOR_BLACK);
+    display_draw_vline(bar_x, bar_y, bar_bottom, DISPLAY_COLOR_BLACK);
+    display_draw_vline(bar_right, bar_y, bar_bottom, DISPLAY_COLOR_BLACK);
+
+    // 版本信息
+    display_draw_text_5x7(24, 180, "Current:", 2, DISPLAY_COLOR_BLACK, DISPLAY_COLOR_WHITE);
+    display_draw_text_5x7(130, 180, CONFIG_EA_FIRMWARE_VERSION, 2, DISPLAY_COLOR_BLUE, DISPLAY_COLOR_WHITE);
+
+    // 提示
+    display_draw_text_5x7(24, 360, "DO NOT POWER OFF", 2, DISPLAY_COLOR_RED, DISPLAY_COLOR_WHITE);
+
+    err = display_update(true, 30000);
+    if (err != EA_OK) {
+        ESP_LOGE(TAG, "OTA progress screen update failed: %d", err);
+        return;
+    }
+}

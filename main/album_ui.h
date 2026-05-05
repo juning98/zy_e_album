@@ -61,6 +61,16 @@ void album_ui_force_white_refresh(void);
  */
 void album_ui_show_temp_color_blocks_once(void);
 
+/**
+ * @brief 显示 OTA 更新进度界面
+ *
+ * @param progress 下载进度百分比（0-100）
+ * @param status_text 状态文字（如"检查更新中..."、"下载中..."）
+ *
+ * @return 无
+ */
+void album_ui_show_ota_progress(int progress, const char *status_text);
+
 #ifdef __cplusplus
 }
 #endif
