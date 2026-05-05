@@ -109,3 +109,69 @@ album_online.c
 5. `components/provisioning/`：理解 AP 配网和 Web 接口。
 6. `components/display/`：理解电子纸驱动和旋转映射。
 7. `components/sd_storage/`：理解离线状态机和 SD 卡播放。
+
+## 9. 离线模式关键代码路径
+
+### 9.1 OFSM 状态机
+
+离线模式由事件驱动状态机（OFSM）驱动，核心在 `components/sd_storage/src/ofsm.c`。
+
+```text
+app_main()
+  -> album_offline_start()        // album_offline.c
+       -> ofsm_start()            // 发送 RECOVER 事件触发 INIT
+       -> ofsm_run()              // 状态机主循环
+            INIT --[TIMER]--> INIT    // SD卡轮询式挂载
+            INIT --[LOAD_COMPLETE]--> LOADING
+            LOADING --[LOAD_COMPLETE]--> DISPLAY
+            DISPLAY --[DISPLAY_DONE]--> IDLE
+```
+
+### 9.2 SD 卡初始化时序
+
+`sd_card.c` 采用轮询式非阻塞初始化，关键时序：
+
+1. `SPI_INIT` 状态：初始化 SPI 总线 + 发送 80 个空时钟（SD 规范要求 ≥74 个 CLK）
+2. 500ms 上电稳定延迟
+3. `CARD_DETECT` 状态：调用 `esp_vfs_fat_sdspi_mount()` 挂载
+4. 失败时释放 SPI 总线，重试（最多 5 次，间隔 1 秒）
+
+### 9.3 ELBP 图片加载流程
+
+`ofsm_states.c` 的 `handle_loading_state()` 处理图片加载：
+
+1. 从播放列表获取下一张图片路径
+2. `sd_image_load_chunk_init()` 读取 ELBP 文件头（32 字节）
+3. 校验 magic、宽高、像素格式、rotation 编码
+4. 循环调用 `sd_image_load_chunk_poll()` 分块读取到帧缓冲
+5. **像素编码转换**：服务端编码 → 设备端编码（0xFF→0x11, 0xFC→0x22, 等）
+6. **旋转角度映射**：ELBP 编码 0-3 → 度数 0/90/180/270
+7. 释放帧缓冲，发送 `LOAD_COMPLETE` 事件
+
+### 9.4 重要数据格式
+
+ELBP 文件头（32 字节，小端序）：
+
+| 偏移 | 类型 | 字段 | 说明 |
+|------|------|------|------|
+| 0x00 | uint32 | magic | 0x454C4250 ("ELBP") |
+| 0x04 | uint16 | version | 格式版本 (1) |
+| 0x06 | uint16 | width | 图片宽度 |
+| 0x08 | uint16 | height | 图片高度 |
+| 0x0A | uint8 | pixel_format | 4=6色墨水屏 |
+| 0x0B | uint8 | rotation | 0-3 编码 |
+| 0x0C | uint32 | data_size | 像素数据长度 |
+| 0x10 | uint32 | data_crc32 | 数据 CRC32 (ISO 3309) |
+| 0x14 | uint8[8] | reserved | 保留 |
+| 0x1C | uint32 | header_crc32 | 头 CRC32 (ISO 3309) |
+
+### 9.5 离线模式日志标签
+
+| TAG | 模块 |
+|-----|------|
+| `OFSM` | 状态机引擎（状态转换、事件分发） |
+| `OFSM_STATES` | 状态处理（INIT/LOADING/DISPLAY/IDLE） |
+| `SD_CARD` | SD 卡驱动（挂载/卸载/重试） |
+| `SD_IMAGE` | 图片存储（ELBP 读取/CRC 校验） |
+| `SD_PLAYLIST` | 播放列表（JSON 解析/进度持久化） |
+| `APP_RESOURCE` | 资源管理（帧缓冲锁/模式切换） |

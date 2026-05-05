@@ -401,6 +401,10 @@ if (ctx->state != new_state) {  // 状态变化才需要通知
 | TF 卡离线模式 - 画面显示 (状态机驱动+帧缓冲) | ✅ 完成 | `ofsm_states.c` handle_display_state |
 | TF 卡离线模式 - 错误提示界面 | ✅ 完成 | `ofsm_states.c` display_error_screen |
 | TF 卡离线模式 - PSRAM 帧缓冲分配 | ✅ 完成 | `app_resource.c` MALLOC_CAP_SPIRAM |
+| TF 卡离线模式 - 像素编码转换 (服务端→设备端) | ✅ 完成 | `ofsm_states.c` handle_loading_state |
+| TF 卡离线模式 - 旋转角度映射 (0-3编码→度数) | ✅ 完成 | `ofsm_states.c` handle_loading_state |
+| ELBP 格式 CRC32 校验修复 | ✅ 完成 | `sd_image_store.c` 查找表20个错误条目已修正 |
+| SD 卡初始化时序优化 | ✅ 完成 | `sd_card.c` 上电稳定延迟+80空CLK+SPI独立初始化 |
 
 ### 10.2 待实现功能
 
